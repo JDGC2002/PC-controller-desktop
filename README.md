@@ -23,3 +23,9 @@ El agente escucha en el puerto TCP 45873 y anuncia `_pccontroller._tcp` mediante
 - Wake-on-LAN. Conecta primero mediante la dirección IPv4 de la interfaz Ethernet del PC para guardar sus datos en el móvil. En la ficha del equipo, selecciona **Enviar señal de encendido**. La señal requiere hardware y firmware compatibles, alimentación para la tarjeta y acceso a la misma red. [Estados de energía en Windows](https://learn.microsoft.com/en-us/windows/win32/power/system-power-states).
 
 WinForms presenta la interfaz y Kestrel recibe WebSockets sobre TLS. La identidad privada se protege mediante DPAPI de Windows y las credenciales se guardan como hashes. Windows Input ejecuta las acciones del catálogo en la sesión activa del usuario.
+
+## Vista del monitor en Android
+
+Selecciona un celular vinculado y marca **Permitir ver el monitor principal**. El permiso se guarda por celular y empieza desactivado para los vínculos existentes y nuevos. Android puede abrir la vista mientras tenga una sesión de mando autenticada. Durante la captura se indica el estado en la ventana y en el icono de la bandeja. **Detener vista de pantalla** en la bandeja interrumpe esa vista. Desmarcar el permiso o quitar el acceso al celular retira su autorización.
+
+La primera versión usa captura de baja frecuencia del monitor principal en la consola física con `Graphics.CopyFromScreen`. Envía imágenes JPEG de hasta 640 px por un WebSocket TLS separado, con un ticket de un uso ligado al canal de control. La captura se detiene al bloquear Windows o cambiar de escritorio. Las imágenes se mantienen en memoria durante el envío. [Graphics.CopyFromScreen](https://learn.microsoft.com/dotnet/api/system.drawing.graphics.copyfromscreen)

@@ -54,6 +54,12 @@ internal sealed partial class ControllerWindow : Form
     private TaskCompletionSource<bool>? pending;
     private readonly System.Windows.Forms.Timer pairingExpiry = new() { Interval = 60_000 };
     private readonly NotifyIcon tray;
+    private readonly ToolStripMenuItem stopSharing = new("Detener vista de pantalla") { Enabled = false };
+    private readonly CheckBox allowScreen = new() { Text = "Permitir ver el monitor principal", AutoSize = true };
+    private readonly Label sharingStatus = Caption("Vista de pantalla inactiva");
+    private int sharingCount;
+    private long previewEpoch;
+    public long PreviewEpoch => Interlocked.Read(ref previewEpoch);
     private readonly CheckBox allowPower = new() { Text = "Permitir apagar, reiniciar y suspender desde el móvil", AutoSize = true };
     private readonly CheckBox rememberPower = new() { Text = "Recordar este permiso en el PC", AutoSize = true };
     // Each change increments the revision. The low bit also represents the current permission.
@@ -79,6 +85,8 @@ internal sealed partial class ControllerWindow : Form
         RefreshDevices();
         var menu = new ContextMenuStrip();
         menu.Items.Add("Abrir", null, (_, _) => Reveal());
+        stopSharing.Click += (_, _) => Interlocked.Increment(ref previewEpoch);
+        menu.Items.Add(stopSharing);
         menu.Items.Add("Buscar actualizaciones", null, async (_, _) =>
         {
             Reveal();
@@ -176,7 +184,29 @@ internal sealed partial class ControllerWindow : Form
     private void Reveal() { Show(); WindowState = FormWindowState.Normal; Activate(); }
     private void RefreshDevices()
     {
+        var selected = (devices.SelectedItem as PairedDevice)?.TokenHash;
+        var paired = store.Devices;
         devices.Items.Clear();
-        devices.Items.AddRange(store.Devices.Cast<object>().ToArray());
+        devices.Items.AddRange(paired.Cast<object>().ToArray());
+        if (selected is not null)
+            devices.SelectedIndex = Array.FindIndex(paired, device => device.TokenHash == selected);
+    }
+
+    public void UpdateSharing(int change)
+    {
+        Interlocked.Add(ref sharingCount, change);
+        if (!IsHandleCreated || IsDisposed) return;
+        try
+        {
+            BeginInvoke(() =>
+            {
+                var active = Volatile.Read(ref sharingCount) > 0;
+                stopSharing.Enabled = active;
+                tray.Text = active ? "PC Controller · pantalla compartida" : "PC Controller";
+                sharingStatus.Text = active ? "Compartiendo el monitor principal" : "Vista de pantalla inactiva";
+                sharingStatus.ForeColor = active ? Accent : Muted;
+            });
+        }
+        catch (InvalidOperationException) { }
     }
 }

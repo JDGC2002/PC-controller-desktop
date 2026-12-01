@@ -17,7 +17,7 @@ internal sealed partial class ControllerWindow
     {
         AutoScaleMode = AutoScaleMode.Dpi;
         Font = new Font("Segoe UI", 10);
-        ClientSize = new Size(720, 566);
+        ClientSize = new Size(720, 618);
         MinimumSize = new Size(710, 450);
         StartPosition = FormStartPosition.CenterScreen;
         BackColor = Canvas;
@@ -79,12 +79,39 @@ internal sealed partial class ControllerWindow
         content.Controls.Add(devices);
         var revoke = ActionButton("Quitar acceso");
         revoke.Enabled = false;
-        devices.SelectedIndexChanged += (_, _) => revoke.Enabled = devices.SelectedItem is PairedDevice;
+        allowScreen.Enabled = false;
+        allowScreen.ForeColor = TextColor;
+        var syncingScreenPermission = false;
+        void SyncScreenPermission(PairedDevice? device)
+        {
+            syncingScreenPermission = true;
+            allowScreen.Checked = device?.ShareScreen == true;
+            syncingScreenPermission = false;
+        }
+        devices.SelectedIndexChanged += (_, _) =>
+        {
+            var selected = devices.SelectedItem as PairedDevice;
+            revoke.Enabled = allowScreen.Enabled = selected is not null;
+            SyncScreenPermission(selected);
+        };
+        allowScreen.CheckedChanged += (_, _) =>
+        {
+            if (syncingScreenPermission || devices.SelectedItem is not PairedDevice device) return;
+            try { store.SetScreenPermission(device.TokenHash, allowScreen.Checked); }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+            {
+                SyncScreenPermission(device);
+                MessageBox.Show(this, "No se pudo guardar el permiso de pantalla.",
+                    "PC Controller", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            }
+        };
         revoke.Click += (_, _) =>
         {
             if (devices.SelectedItem is PairedDevice device) store.Revoke(device.TokenHash);
         };
         content.Controls.Add(revoke);
+        sharingStatus.ForeColor = Muted;
+        content.Controls.AddRange([allowScreen, sharingStatus]);
 
         content.Controls.Add(Section("ENERGÍA", 17));
         allowPower.Text = "Permitir controles de energía";

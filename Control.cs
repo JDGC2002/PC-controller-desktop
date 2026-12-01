@@ -6,7 +6,7 @@ using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using System.Text.Json;
 
-internal record PairedDevice(string Name, string TokenHash);
+internal record PairedDevice(string Name, string TokenHash, bool ShareScreen = false);
 
 internal sealed class PairingStore
 {
@@ -52,6 +52,13 @@ internal sealed class PairingStore
 
     public static string Hash(string token) => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(token)));
     public bool Contains(string hash) { lock (gate) return devices.Exists(device => device.TokenHash == hash); }
+    public bool CanShareScreen(string hash) { lock (gate) return devices.Exists(device => device.TokenHash == hash && device.ShareScreen); }
+
+    public void SetScreenPermission(string hash, bool allowed)
+    {
+        lock (gate) Persist(devices.Select(device => device.TokenHash == hash ? device with { ShareScreen = allowed } : device).ToArray());
+        Changed?.Invoke();
+    }
 
     public string Add(string name)
     {
@@ -76,7 +83,7 @@ internal sealed class PairingStore
     }
 }
 
-internal sealed class ControllerServer(PairingStore store, ControllerWindow window, AccessNetwork network)
+internal sealed partial class ControllerServer(PairingStore store, ControllerWindow window, AccessNetwork network)
 {
     private readonly CancellationTokenSource stopping = new();
     private readonly SemaphoreSlim controller = new(1, 1);
@@ -148,7 +155,7 @@ internal sealed class ControllerServer(PairingStore store, ControllerWindow wind
             CheckRevocation();
             var wake = route == "lan" ? WakeTarget.ForAddress(context.Connection.LocalIpAddress) : null;
             var powerEnabled = window.PowerEnabled;
-            await SendAsync(ws, new { type = "ready", wake, route, capabilities = new { power = true, privateRoutes = true }, powerEnabled }, cancellation);
+            await SendAsync(ws, new { type = "ready", wake, route, capabilities = new { power = true, privateRoutes = true, preview = true }, powerEnabled }, cancellation);
             PowerConfirmation? power = null;
             while (!cancellation.IsCancellationRequested)
             {
@@ -170,6 +177,12 @@ internal sealed class ControllerServer(PairingStore store, ControllerWindow wind
                     case "clipboard.read":
                     case "clipboard.write":
                         await ClipboardAsync(ws, payload, cancellation);
+                        break;
+                    case "preview.start":
+                        await StartPreviewAsync(ws, context, route, hash, payload, cancellation);
+                        break;
+                    case "preview.stop":
+                        Interlocked.Exchange(ref preview, null);
                         break;
                     case "power.prepare":
                         var actionName = payload.GetProperty("action").GetString();
@@ -216,6 +229,7 @@ internal sealed class ControllerServer(PairingStore store, ControllerWindow wind
             store.Changed -= CheckRevocation;
             if (hasControl)
             {
+                Interlocked.Exchange(ref preview, null);
                 foreach (var button in held) WindowsInput.Button(button, false);
                 controller.Release();
             }

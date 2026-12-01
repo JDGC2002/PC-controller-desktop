@@ -48,6 +48,7 @@ internal sealed class NetworkHost(PairingStore store, ControllerWindow window) :
         app = builder.Build();
         app.UseWebSockets();
         app.Map("/control", server.ConnectAsync);
+        app.Map("/preview", server.PreviewAsync);
         try { app.StartAsync().GetAwaiter().GetResult(); }
         catch (IOException)
         {
