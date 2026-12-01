@@ -423,12 +423,12 @@ internal static class WindowsInput
                     case "browserBack": Key(0xA6); break;
                     case "browserForward": Key(0xA7); break;
                     case "browserReload": Key(0xA8); break;
-                    case "newTab": Chord(0x11, 0x54); break;
-                    case "closeTab": Chord(0x11, 0x57); break;
-                    case "nextTab": Chord(0x11, 0x09); break;
+                    case "newTab": Chord(0x54, 0x11); break;
+                    case "closeTab": Chord(0x57, 0x11); break;
+                    case "nextTab": Chord(0x09, 0x11); break;
                     case "previousSlide": Key(0x21); break;
                     case "nextSlide": Key(0x22); break;
-                    case "switchApp": Chord(0x12, 0x09); break;
+                    case "switchApp": Chord(0x09, 0x11, 0x12); break;
                 }
                 break;
         }
@@ -440,16 +440,24 @@ internal static class WindowsInput
     public static void Scroll(int delta) => Mouse(0x800, data: delta);
 
     private static void Key(ushort key) { Keyboard(key, 0, 0); Keyboard(key, 0, 2); }
-    private static void Chord(ushort modifier, ushort key)
+    private static void Chord(ushort key, params ushort[] modifiers)
     {
-        Keyboard(modifier, 0, 0);
-        Key(key);
-        Keyboard(modifier, 0, 2);
+        var inputs = new Input[modifiers.Length * 2 + 2];
+        for (var index = 0; index < modifiers.Length; index++)
+        {
+            inputs[index] = KeyboardEvent(modifiers[index], 0, 0);
+            inputs[inputs.Length - 1 - index] = KeyboardEvent(modifiers[index], 0, 2);
+        }
+        inputs[modifiers.Length] = KeyboardEvent(key, 0, 0);
+        inputs[modifiers.Length + 1] = KeyboardEvent(key, 0, 2);
+        _ = SendInput((uint)inputs.Length, inputs, Marshal.SizeOf<Input>());
     }
     private static void Mouse(uint flags, int x = 0, int y = 0, int data = 0) =>
         Send(new Input { Type = 0, Data = new InputUnion { Mouse = new MouseData { X = x, Y = y, Data = unchecked((uint)data), Flags = flags } } });
     private static void Keyboard(ushort key, ushort scan, uint flags) =>
-        Send(new Input { Type = 1, Data = new InputUnion { Keyboard = new KeyboardData { Key = key, Scan = scan, Flags = flags } } });
+        Send(KeyboardEvent(key, scan, flags));
+    private static Input KeyboardEvent(ushort key, ushort scan, uint flags) =>
+        new() { Type = 1, Data = new InputUnion { Keyboard = new KeyboardData { Key = key, Scan = scan, Flags = flags } } };
     private static void Send(Input input) => _ = SendInput(1, [input], Marshal.SizeOf<Input>());
 
     [DllImport("user32.dll", SetLastError = true)]
