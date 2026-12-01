@@ -7,7 +7,7 @@ using System.Text;
 using System.Text.Json;
 
 internal record PairedDevice(string Name, string TokenHash, bool ShareScreen = false,
-    string? InstallationId = null, string? Alias = null, DateTimeOffset? LastSeen = null)
+    string? InstallationId = null, string? Alias = null, DateTimeOffset? LastSeen = null, bool ShareOtherScreens = false)
 {
     [System.Text.Json.Serialization.JsonIgnore]
     public string DisplayName => Alias ?? Name;
@@ -58,10 +58,19 @@ internal sealed class PairingStore
     public static string Hash(string token) => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(token)));
     public bool Contains(string hash) { lock (gate) return devices.Exists(device => device.TokenHash == hash); }
     public bool CanShareScreen(string hash) { lock (gate) return devices.Exists(device => device.TokenHash == hash && device.ShareScreen); }
+    public bool CanShareOtherScreens(string hash) { lock (gate) return devices.Exists(device => device.TokenHash == hash && device.ShareScreen && device.ShareOtherScreens); }
 
     public void SetScreenPermission(string hash, bool allowed)
     {
-        lock (gate) Persist(devices.Select(device => device.TokenHash == hash ? device with { ShareScreen = allowed } : device).ToArray());
+        lock (gate) Persist(devices.Select(device => device.TokenHash == hash
+            ? device with { ShareScreen = allowed, ShareOtherScreens = allowed && device.ShareOtherScreens } : device).ToArray());
+        Changed?.Invoke();
+    }
+
+    public void SetOtherScreensPermission(string hash, bool allowed)
+    {
+        lock (gate) Persist(devices.Select(device => device.TokenHash == hash
+            ? device with { ShareOtherScreens = allowed && device.ShareScreen } : device).ToArray());
         Changed?.Invoke();
     }
 
@@ -70,7 +79,8 @@ internal sealed class PairingStore
         lock (gate)
         {
             var previous = installationId is null ? null : devices.Find(device => device.InstallationId == installationId);
-            var linked = new PairedDevice(name, Hash(token), previous?.ShareScreen == true, installationId, previous?.Alias);
+            var linked = new PairedDevice(name, Hash(token), previous?.ShareScreen == true, installationId, previous?.Alias,
+                ShareOtherScreens: previous?.ShareOtherScreens == true);
             Persist([.. devices.Where(device => installationId is null || device.InstallationId != installationId), linked]);
         }
         Changed?.Invoke();
@@ -194,7 +204,12 @@ internal sealed partial class ControllerServer(PairingStore store, ControllerWin
             store.RecordConnection(hash, ReadInstallationId(data));
             var wake = route == "lan" ? WakeTarget.ForAddress(context.Connection.LocalIpAddress) : null;
             var powerEnabled = window.PowerEnabled;
-            await SendAsync(ws, new { type = "ready", wake, route, capabilities = new { power = true, privateRoutes = true, preview = true, monitor = true }, powerEnabled }, cancellation);
+            var images = new ClipboardSession(hash, context.Connection.LocalIpAddress, context.Connection.RemoteIpAddress,
+                route, cancellation);
+            Volatile.Write(ref clipboardSession, images);
+            await SendAsync(ws, new { type = "ready", wake, route, capabilities = new { power = true,
+                privateRoutes = true, preview = true, monitor = true, enhancedMonitor = true },
+                clipboardImageKey = images.Key, powerEnabled }, cancellation);
             PowerConfirmation? power = null;
             while (!cancellation.IsCancellationRequested)
             {
@@ -222,6 +237,9 @@ internal sealed partial class ControllerServer(PairingStore store, ControllerWin
                         break;
                     case "preview.stop":
                         StopPreview();
+                        break;
+                    case "preview.viewport":
+                        ApplyPreviewViewport(context, payload);
                         break;
                     case "monitor.pointer":
                         ApplyMonitorPointer(context, payload);
@@ -271,6 +289,8 @@ internal sealed partial class ControllerServer(PairingStore store, ControllerWin
             store.Changed -= CheckRevocation;
             if (hasControl)
             {
+                Volatile.Write(ref clipboardSession, null);
+                session.Cancel();
                 StopPreview();
                 foreach (var button in held) WindowsInput.Button(button, false);
                 controller.Release();

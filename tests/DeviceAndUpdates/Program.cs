@@ -1,3 +1,4 @@
+using System.Drawing;
 using System.Net;
 using System.Net.Sockets;
 using System.Net.WebSockets;
@@ -10,9 +11,24 @@ try
     TestDevices(directory);
     await TestDownloadsAsync(directory);
     await TestNetworkChangesAsync(directory);
-    Console.WriteLine("Vinculación, catálogo, integridad del instalador y recuperación del servidor verificados.");
+    TestMonitorGeometry();
+    TestClipboardImages();
+    Console.WriteLine("Vinculación, catálogo, integridad del instalador, red, monitores y portapapeles verificados.");
 }
 finally { Directory.Delete(directory, recursive: true); }
+
+static void TestClipboardImages()
+{
+    var png = Convert.FromBase64String("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a5mQAAAAASUVORK5CYII=");
+    Require(ControllerServer.ValidClipboardPng(png), "A normal PNG header must be accepted.");
+    Require(!ControllerServer.ValidClipboardPng(png.AsSpan(0, 30)), "Truncated headers must be rejected.");
+    var oversized = png.ToArray();
+    System.Buffers.Binary.BinaryPrimitives.WriteInt32BigEndian(oversized.AsSpan(16, 4), 4096);
+    System.Buffers.Binary.BinaryPrimitives.WriteInt32BigEndian(oversized.AsSpan(20, 4), 4096);
+    Require(!ControllerServer.ValidClipboardPng(oversized), "The pixel limit must be checked before decoding.");
+    png[0] = 0;
+    Require(!ControllerServer.ValidClipboardPng(png), "Non-PNG input must be rejected.");
+}
 
 static void TestDevices(string directory)
 {
@@ -27,6 +43,8 @@ static void TestDevices(string directory)
     var store = new PairingStore(directory);
     var phone = new string('A', 32);
     store.RecordConnection(old1, phone);
+    Require(!store.CanShareOtherScreens(old1), "Previous links must only share the main screen.");
+    store.SetOtherScreensPermission(old1, true);
     store.RecordConnection(old2, phone);
     store.SetAlias(old1, " Mi celular ");
     store.CompletePairing("Android · PC Controller", "replacement", phone);
@@ -35,6 +53,10 @@ static void TestDevices(string directory)
     Require(persisted.Devices.Length == 2 && !persisted.Contains(old1) && persisted.Contains(old2),
         "Re-pairing must replace only the identified credential.");
     Require(paired.DisplayName == "Mi celular" && paired.ShareScreen, "Alias and permission must survive.");
+    Require(persisted.CanShareOtherScreens(paired.TokenHash), "Other screen permission must preserve the installation identity.");
+    persisted.SetScreenPermission(paired.TokenHash, false);
+    persisted.SetScreenPermission(paired.TokenHash, true);
+    Require(!persisted.CanShareOtherScreens(paired.TokenHash), "Revoking the main screen must also revoke other screens.");
     persisted.RecordConnection(paired.TokenHash, phone);
     Require(persisted.Devices.Single(device => device.TokenHash == paired.TokenHash).LastSeen is not null,
         "The last successful authentication must identify the active link.");
@@ -73,6 +95,20 @@ static async Task TestDownloadsAsync(string directory)
 static void Require(bool condition, string message)
 {
     if (!condition) throw new InvalidOperationException(message);
+}
+
+static void TestMonitorGeometry()
+{
+    Require(ScreenPreview.Fit(new Size(3840, 2160), 1600, new Size(720, 1280)) == new Size(720, 405),
+        "The frame must fit the phone viewport without stretching.");
+    Require(ScreenPreview.Fit(new Size(1080, 1920), 960, new Size(1300, 1000)) == new Size(540, 960),
+        "The bandwidth limit must still constrain a portrait display.");
+    Require(ScreenPreview.Fit(new Size(640, 360), 1600, new Size(1300, 1000)) == new Size(640, 360),
+        "The capture must not upscale its source.");
+    var other = new Rectangle(-1920, -160, 1920, 1080);
+    Require(ScreenPreview.PointerPosition(other, 0, 0) == new Point(-1920, -160) &&
+        ScreenPreview.PointerPosition(other, 65535, 65535) == new Point(-1, 919),
+        "Pointer input must remain on the selected monitor even at negative coordinates.");
 }
 
 static async Task TestNetworkChangesAsync(string directory)

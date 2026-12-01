@@ -10,6 +10,16 @@ internal sealed class ScreenPreview : IDisposable
     private Bitmap? frame;
     private readonly MemoryStream output = new();
 
+    internal sealed record Display(string Id, Rectangle Bounds, bool Primary);
+
+    internal static Display[] Displays() => Screen.AllScreens
+        .OrderByDescending(screen => screen.Primary)
+        .ThenBy(screen => screen.Bounds.Left).ThenBy(screen => screen.Bounds.Top)
+        .Select(screen => new Display(screen.DeviceName, screen.Bounds, screen.Primary)).ToArray();
+
+    internal static bool IsCurrent(Display display) => Screen.AllScreens.Any(screen =>
+        screen.DeviceName == display.Id && screen.Bounds == display.Bounds && screen.Primary == display.Primary);
+
     public static bool IsInteractive()
     {
         if (Environment.ProcessId == 0 || !ProcessIdToSessionId((uint)Environment.ProcessId, out var session) ||
@@ -27,36 +37,42 @@ internal sealed class ScreenPreview : IDisposable
         finally { CloseDesktop(desktop); }
     }
 
-    public byte[]? Capture(int limit, int maxBytes, long quality)
+    public byte[]? Capture(Display display, Size viewport, int limit, int maxBytes, long quality)
     {
-        if (!IsInteractive() || Screen.PrimaryScreen is not { } monitor) return null;
-        var bounds = monitor.Bounds;
+        if (!IsInteractive() || !IsCurrent(display)) return null;
+        var bounds = display.Bounds;
         try
         {
-            var size = Fit(bounds.Size, limit);
-            if (frame?.Size != size)
+            for (var attempt = 0; attempt < 3; attempt++)
             {
-                frame?.Dispose();
-                frame = new Bitmap(size.Width, size.Height, PixelFormat.Format24bppRgb);
-            }
-            using (var graphics = Graphics.FromImage(frame!))
-            {
-                if (!CopyScaled(graphics, bounds, size)) return null;
-                var cursor = Cursor.Position;
-                if (bounds.Contains(cursor))
+                var size = Fit(bounds.Size, limit, viewport);
+                if (frame?.Size != size)
                 {
-                    var x = (cursor.X - bounds.X) * size.Width / bounds.Width;
-                    var y = (cursor.Y - bounds.Y) * size.Height / bounds.Height;
-                    var markerSize = Math.Max(12, limit / 64);
-                    Point[] marker = [new(x, y), new(x, y + markerSize), new(x + markerSize / 3, y + markerSize * 2 / 3),
-                        new(x + markerSize * 2 / 3, y + markerSize * 2 / 3)];
-                    graphics.FillPolygon(Brushes.White, marker);
-                    graphics.DrawPolygon(Pens.Black, marker);
+                    frame?.Dispose();
+                    frame = new Bitmap(size.Width, size.Height, PixelFormat.Format24bppRgb);
                 }
+                using (var graphics = Graphics.FromImage(frame!))
+                {
+                    if (!CopyScaled(graphics, bounds, size)) return null;
+                    var cursor = Cursor.Position;
+                    if (bounds.Contains(cursor))
+                    {
+                        var x = (cursor.X - bounds.X) * size.Width / bounds.Width;
+                        var y = (cursor.Y - bounds.Y) * size.Height / bounds.Height;
+                        var markerSize = Math.Max(12, Math.Max(size.Width, size.Height) / 64);
+                        Point[] marker = [new(x, y), new(x, y + markerSize), new(x + markerSize / 3, y + markerSize * 2 / 3),
+                            new(x + markerSize * 2 / 3, y + markerSize * 2 / 3)];
+                        graphics.FillPolygon(Brushes.White, marker);
+                        graphics.DrawPolygon(Pens.Black, marker);
+                    }
+                }
+                Encode(quality);
+                if (output.Length > maxBytes) Encode(38);
+                if (output.Length > 0 && output.Length <= maxBytes)
+                    return IsInteractive() && IsCurrent(display) ? output.ToArray() : null;
+                limit = Math.Max(1, Math.Max(size.Width, size.Height) * 3 / 4);
             }
-            Encode(quality);
-            if (output.Length > maxBytes) Encode(38);
-            return output.Length > 0 && output.Length <= maxBytes && IsInteractive() ? output.ToArray() : null;
+            return null;
         }
         catch (Exception error) when (error is Win32Exception or ExternalException or ArgumentException)
         {
@@ -94,13 +110,16 @@ internal sealed class ScreenPreview : IDisposable
         finally { ReleaseDC(IntPtr.Zero, screen); }
     }
 
-    public static bool MovePointer(int x, int y)
+    public static bool MovePointer(Display display, int x, int y)
     {
-        if (Screen.PrimaryScreen is not { } screen) return false;
-        var bounds = screen.Bounds;
-        return SetCursorPos(bounds.Left + x * (bounds.Width - 1) / 65535,
-            bounds.Top + y * (bounds.Height - 1) / 65535);
+        if (!IsCurrent(display)) return false;
+        var point = PointerPosition(display.Bounds, x, y);
+        return SetCursorPos(point.X, point.Y);
     }
+
+    internal static Point PointerPosition(Rectangle bounds, int x, int y) => new(
+        bounds.Left + (int)((long)x * (bounds.Width - 1) / 65535),
+        bounds.Top + (int)((long)y * (bounds.Height - 1) / 65535));
 
     public void Dispose()
     {
@@ -108,9 +127,11 @@ internal sealed class ScreenPreview : IDisposable
         output.Dispose();
     }
 
-    internal static Size Fit(Size size, int limit)
+    internal static Size Fit(Size size, int limit, Size viewport = default)
     {
         var scale = Math.Min(1d, (double)limit / Math.Max(size.Width, size.Height));
+        if (!viewport.IsEmpty)
+            scale = Math.Min(scale, Math.Min((double)viewport.Width / size.Width, (double)viewport.Height / size.Height));
         return new Size(Math.Max(1, (int)(size.Width * scale)), Math.Max(1, (int)(size.Height * scale)));
     }
 

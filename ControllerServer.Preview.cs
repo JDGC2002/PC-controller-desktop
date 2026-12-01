@@ -6,11 +6,12 @@ using System.Text.Json;
 internal sealed partial class ControllerServer
 {
     private sealed record PreviewGrant(PreviewTicket Ticket, string Device, IPAddress? Local, IPAddress? Remote, string Route,
-        long Epoch, CancellationToken Control, bool Monitor)
+        long Epoch, CancellationToken Control, bool Monitor, int RequestId, ScreenPreview.Display Display, bool Enhanced)
     {
         public object Gate { get; } = new();
         public CancellationTokenSource? Stream { get; set; }
         public bool Dragging { get; set; }
+        public Size Viewport { get; set; }
 
         public void Stop()
         {
@@ -46,10 +47,35 @@ internal sealed partial class ControllerServer
         }
         var monitor = payload.TryGetProperty("mode", out var mode) && mode.ValueKind == JsonValueKind.String &&
             mode.GetString() == "monitor";
+        var enhanced = monitor && payload.TryGetProperty("enhanced", out var capability) &&
+            capability.ValueKind == JsonValueKind.True;
+        var available = ScreenPreview.Displays();
+        var displays = enhanced && store.CanShareOtherScreens(hash) ? available : available.Where(item => item.Primary).ToArray();
+        var requestedDisplay = enhanced && payload.TryGetProperty("display", out var displayField) &&
+            displayField.ValueKind == JsonValueKind.String ? displayField.GetString() : null;
+        var display = displays.FirstOrDefault(item => item.Id == requestedDisplay) ?? displays.FirstOrDefault();
+        if (display is null)
+        {
+            await SendAsync(ws, new { type = "preview.denied", id = requestId, message = "Windows no tiene un monitor disponible." }, cancellation);
+            return;
+        }
         var grant = new PreviewGrant(new PreviewTicket(), hash, context.Connection.LocalIpAddress, context.Connection.RemoteIpAddress,
-            route, window.PreviewEpoch, cancellation, monitor);
+            route, window.PreviewEpoch, cancellation, monitor, requestId, display, enhanced)
+        {
+            Viewport = enhanced ? ReadViewport(payload) : Size.Empty,
+        };
         Interlocked.Exchange(ref preview, grant)?.Stop();
-        await SendAsync(ws, new { type = "preview.ticket", id = requestId, ticket = grant.Ticket.Value }, cancellation);
+        if (enhanced)
+        {
+            var monitors = displays.Select((item, index) => new
+            {
+                id = item.Id, index = index + 1, primary = item.Primary,
+                width = item.Bounds.Width, height = item.Bounds.Height,
+            });
+            await SendAsync(ws, new { type = "preview.ticket", id = requestId, ticket = grant.Ticket.Value,
+                display = display.Id, monitors, otherDisplaysBlocked = available.Length > displays.Length }, cancellation);
+        }
+        else await SendAsync(ws, new { type = "preview.ticket", id = requestId, ticket = grant.Ticket.Value }, cancellation);
     }
 
     public async Task PreviewAsync(HttpContext context)
@@ -89,7 +115,9 @@ internal sealed partial class ControllerServer
             using var capture = new ScreenPreview();
             var clock = new Stopwatch();
             var ack = new byte[1];
-            int[] resolutions = grant.Route == "lan" ? [1280, 1024, 800] : [1024, 900, 720];
+            int[] resolutions = grant.Enhanced
+                ? grant.Route == "lan" ? [1600, 1280, 960] : [1280, 1024, 768]
+                : grant.Route == "lan" ? [1280, 1024, 800] : [1024, 900, 720];
             var targetMs = grant.Monitor ? (grant.Route == "lan" ? 50 : 67) : 500;
             var quality = 0;
             var slow = 0;
@@ -99,9 +127,11 @@ internal sealed partial class ControllerServer
             while (Matches(grant, context) && !lifetime.IsCancellationRequested)
             {
                 clock.Restart();
+                Size viewport;
+                lock (grant.Gate) viewport = grant.Viewport;
                 var frame = grant.Monitor
-                    ? capture.Capture(resolutions[quality], 384 * 1024, 65 - 5 * quality)
-                    : capture.Capture(640, 128 * 1024, 55);
+                    ? capture.Capture(grant.Display, viewport, resolutions[quality], 384 * 1024, 65 - 5 * quality)
+                    : capture.Capture(grant.Display, Size.Empty, 640, 128 * 1024, 55);
                 if (frame is null || !Matches(grant, context)) break;
                 // Refresh a static frame periodically so the client can still detect a stalled stream.
                 var unchanged = grant.Monitor && latest is not null && frame.AsSpan().SequenceEqual(latest);
@@ -146,11 +176,28 @@ internal sealed partial class ControllerServer
 
     private void StopPreview() => Interlocked.Exchange(ref preview, null)?.Stop();
 
+    private void ApplyPreviewViewport(HttpContext context, JsonElement payload)
+    {
+        var grant = Volatile.Read(ref preview);
+        if (grant is not { Enhanced: true } || !ReadNumber(payload, "id", out var id) || id != grant.RequestId) return;
+        var viewport = ReadViewport(payload);
+        if (viewport.IsEmpty) return;
+        lock (grant.Gate)
+        {
+            if (Matches(grant, context)) grant.Viewport = viewport;
+        }
+    }
+
+    private static Size ReadViewport(JsonElement payload) =>
+        ReadNumber(payload, "width", out var width) && ReadNumber(payload, "height", out var height) && width > 0 && height > 0
+            ? new Size(Math.Clamp(width, 128, 1920), Math.Clamp(height, 128, 1920)) : Size.Empty;
+
     private void ApplyMonitorPointer(HttpContext context, JsonElement payload)
     {
         var grant = Volatile.Read(ref preview);
         if (grant is not { Monitor: true } ||
             !payload.TryGetProperty("phase", out var field) || field.ValueKind != JsonValueKind.String) return;
+        if (grant.Enhanced && (!ReadNumber(payload, "id", out var id) || id != grant.RequestId)) return;
         var phase = field.GetString();
         if (phase is not ("cancel" or "move" or "down" or "up" or "click" or "right" or "scroll")) return;
         lock (grant.Gate)
@@ -159,7 +206,7 @@ internal sealed partial class ControllerServer
             if (phase == "cancel") { grant.ReleasePointer(); return; }
             if (!ReadNumber(payload, "x", out var x) || x is < 0 or > 65535 ||
                 !ReadNumber(payload, "y", out var y) || y is < 0 or > 65535 ||
-                !ScreenPreview.MovePointer(x, y))
+                !ScreenPreview.MovePointer(grant.Display, x, y))
             {
                 if (phase == "up") grant.ReleasePointer();
                 return;
@@ -200,5 +247,5 @@ internal sealed partial class ControllerServer
         grant.Epoch == window.PreviewEpoch && !grant.Control.IsCancellationRequested &&
         Equals(grant.Local, context.Connection.LocalIpAddress) &&
         Equals(grant.Remote, context.Connection.RemoteIpAddress) &&
-        store.CanShareScreen(grant.Device);
+        (grant.Display.Primary ? store.CanShareScreen(grant.Device) : store.CanShareOtherScreens(grant.Device));
 }

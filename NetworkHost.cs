@@ -53,6 +53,7 @@ internal sealed class NetworkHost(PairingStore store, ControllerWindow window) :
         app.UseWebSockets();
         app.Map("/control", controller.ConnectAsync);
         app.Map("/preview", controller.PreviewAsync);
+        app.Map("/clipboard-image", controller.ClipboardImageAsync);
         try { app.StartAsync(cancellation).GetAwaiter().GetResult(); }
         catch (Exception error) when (IsNetworkFailure(error))
         {
