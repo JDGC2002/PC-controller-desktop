@@ -1,12 +1,14 @@
 using System.ComponentModel;
-using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
 using System.Runtime.InteropServices;
 using System.Text;
 
-internal static class ScreenPreview
+internal sealed class ScreenPreview : IDisposable
 {
-    public const int MaxFrameBytes = 128 * 1024;
+    private static readonly ImageCodecInfo Jpeg = ImageCodecInfo.GetImageEncoders()
+        .First(codec => codec.FormatID == ImageFormat.Jpeg.Guid);
+    private Bitmap? frame;
+    private readonly MemoryStream output = new();
 
     public static bool IsInteractive()
     {
@@ -25,42 +27,85 @@ internal static class ScreenPreview
         finally { CloseDesktop(desktop); }
     }
 
-    public static byte[]? Capture()
+    public byte[]? Capture(int limit, int maxBytes, long quality)
     {
         if (!IsInteractive() || Screen.PrimaryScreen is not { } monitor) return null;
         var bounds = monitor.Bounds;
         try
         {
-            using var source = new Bitmap(bounds.Width, bounds.Height, PixelFormat.Format24bppRgb);
-            using (var graphics = Graphics.FromImage(source))
-                graphics.CopyFromScreen(bounds.Location, Point.Empty, bounds.Size, CopyPixelOperation.SourceCopy);
-            var size = Fit(bounds.Size, 640);
-            using var thumbnail = new Bitmap(size.Width, size.Height, PixelFormat.Format24bppRgb);
-            using (var graphics = Graphics.FromImage(thumbnail))
+            var size = Fit(bounds.Size, limit);
+            if (frame?.Size != size)
             {
-                graphics.InterpolationMode = InterpolationMode.HighQualityBilinear;
-                graphics.DrawImage(source, new Rectangle(Point.Empty, size));
+                frame?.Dispose();
+                frame = new Bitmap(size.Width, size.Height, PixelFormat.Format24bppRgb);
+            }
+            using (var graphics = Graphics.FromImage(frame!))
+            {
+                if (!CopyScaled(graphics, bounds, size)) return null;
                 var cursor = Cursor.Position;
                 if (bounds.Contains(cursor))
                 {
                     var x = (cursor.X - bounds.X) * size.Width / bounds.Width;
                     var y = (cursor.Y - bounds.Y) * size.Height / bounds.Height;
-                    Point[] marker = [new(x, y), new(x, y + 14), new(x + 4, y + 10), new(x + 10, y + 10)];
+                    var markerSize = Math.Max(12, limit / 64);
+                    Point[] marker = [new(x, y), new(x, y + markerSize), new(x + markerSize / 3, y + markerSize * 2 / 3),
+                        new(x + markerSize * 2 / 3, y + markerSize * 2 / 3)];
                     graphics.FillPolygon(Brushes.White, marker);
                     graphics.DrawPolygon(Pens.Black, marker);
                 }
             }
-            using var output = new MemoryStream();
-            var jpeg = ImageCodecInfo.GetImageEncoders().First(codec => codec.FormatID == ImageFormat.Jpeg.Guid);
-            using var options = new EncoderParameters(1);
-            options.Param[0] = new EncoderParameter(System.Drawing.Imaging.Encoder.Quality, 55L);
-            thumbnail.Save(output, jpeg, options);
-            return output.Length is > 0 and <= MaxFrameBytes && IsInteractive() ? output.ToArray() : null;
+            Encode(quality);
+            if (output.Length > maxBytes) Encode(38);
+            return output.Length > 0 && output.Length <= maxBytes && IsInteractive() ? output.ToArray() : null;
         }
         catch (Exception error) when (error is Win32Exception or ExternalException or ArgumentException)
         {
             return null;
         }
+    }
+
+    private void Encode(long quality)
+    {
+        output.SetLength(0);
+        output.Position = 0;
+        using var options = new EncoderParameters(1);
+        options.Param[0] = new EncoderParameter(System.Drawing.Imaging.Encoder.Quality, quality);
+        frame!.Save(output, Jpeg, options);
+    }
+
+    private static bool CopyScaled(Graphics graphics, Rectangle source, Size target)
+    {
+        var screen = GetDC(IntPtr.Zero);
+        if (screen == IntPtr.Zero) return false;
+        try
+        {
+            var destination = graphics.GetHdc();
+            try
+            {
+                const int halftone = 4;
+                const uint sourceCopy = 0x00CC0020;
+                SetStretchBltMode(destination, halftone);
+                SetBrushOrgEx(destination, 0, 0, IntPtr.Zero);
+                return StretchBlt(destination, 0, 0, target.Width, target.Height, screen,
+                    source.X, source.Y, source.Width, source.Height, sourceCopy);
+            }
+            finally { graphics.ReleaseHdc(destination); }
+        }
+        finally { ReleaseDC(IntPtr.Zero, screen); }
+    }
+
+    public static bool MovePointer(int x, int y)
+    {
+        if (Screen.PrimaryScreen is not { } screen) return false;
+        var bounds = screen.Bounds;
+        return SetCursorPos(bounds.Left + x * (bounds.Width - 1) / 65535,
+            bounds.Top + y * (bounds.Height - 1) / 65535);
+    }
+
+    public void Dispose()
+    {
+        frame?.Dispose();
+        output.Dispose();
     }
 
     internal static Size Fit(Size size, int limit)
@@ -86,6 +131,28 @@ internal static class ScreenPreview
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool GetUserObjectInformation(IntPtr handle, int index, StringBuilder value, uint length, out uint needed);
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr GetDC(IntPtr window);
+
+    [DllImport("user32.dll")]
+    private static extern int ReleaseDC(IntPtr window, IntPtr dc);
+
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool SetCursorPos(int x, int y);
+
+    [DllImport("gdi32.dll")]
+    private static extern int SetStretchBltMode(IntPtr dc, int mode);
+
+    [DllImport("gdi32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool SetBrushOrgEx(IntPtr dc, int x, int y, IntPtr previous);
+
+    [DllImport("gdi32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool StretchBlt(IntPtr destination, int x, int y, int width, int height,
+        IntPtr source, int sourceX, int sourceY, int sourceWidth, int sourceHeight, uint operation);
 }
 
 internal sealed class PreviewTicket

@@ -155,7 +155,7 @@ internal sealed partial class ControllerServer(PairingStore store, ControllerWin
             CheckRevocation();
             var wake = route == "lan" ? WakeTarget.ForAddress(context.Connection.LocalIpAddress) : null;
             var powerEnabled = window.PowerEnabled;
-            await SendAsync(ws, new { type = "ready", wake, route, capabilities = new { power = true, privateRoutes = true, preview = true }, powerEnabled }, cancellation);
+            await SendAsync(ws, new { type = "ready", wake, route, capabilities = new { power = true, privateRoutes = true, preview = true, monitor = true }, powerEnabled }, cancellation);
             PowerConfirmation? power = null;
             while (!cancellation.IsCancellationRequested)
             {
@@ -182,7 +182,10 @@ internal sealed partial class ControllerServer(PairingStore store, ControllerWin
                         await StartPreviewAsync(ws, context, route, hash, payload, cancellation);
                         break;
                     case "preview.stop":
-                        Interlocked.Exchange(ref preview, null);
+                        StopPreview();
+                        break;
+                    case "monitor.pointer":
+                        ApplyMonitorPointer(context, payload);
                         break;
                     case "power.prepare":
                         var actionName = payload.GetProperty("action").GetString();
@@ -229,7 +232,7 @@ internal sealed partial class ControllerServer(PairingStore store, ControllerWin
             store.Changed -= CheckRevocation;
             if (hasControl)
             {
-                Interlocked.Exchange(ref preview, null);
+                StopPreview();
                 foreach (var button in held) WindowsInput.Button(button, false);
                 controller.Release();
             }
@@ -346,7 +349,7 @@ internal static class WindowsInput
         switch (payload.GetProperty("type").GetString())
         {
             case "pointer.move": Mouse(1, Number("dx", 250), Number("dy", 250)); break;
-            case "pointer.scroll": Mouse(0x800, data: Number("delta", 600)); break;
+            case "pointer.scroll": Scroll(Number("delta", 600)); break;
             case "pointer.button":
                 var button = payload.GetProperty("button").GetString();
                 if (button is not ("left" or "right")) return;
@@ -399,6 +402,8 @@ internal static class WindowsInput
 
     public static void Button(string button, bool down) =>
         Mouse(button == "left" ? down ? 2u : 4u : down ? 8u : 16u);
+
+    public static void Scroll(int delta) => Mouse(0x800, data: delta);
 
     private static void Key(ushort key) { Keyboard(key, 0, 0); Keyboard(key, 0, 2); }
     private static void Chord(ushort modifier, ushort key)
