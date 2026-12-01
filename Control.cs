@@ -6,7 +6,12 @@ using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using System.Text.Json;
 
-internal record PairedDevice(string Name, string TokenHash, bool ShareScreen = false);
+internal record PairedDevice(string Name, string TokenHash, bool ShareScreen = false,
+    string? InstallationId = null, string? Alias = null, DateTimeOffset? LastSeen = null)
+{
+    [System.Text.Json.Serialization.JsonIgnore]
+    public string DisplayName => Alias ?? Name;
+}
 
 internal sealed class PairingStore
 {
@@ -17,9 +22,9 @@ internal sealed class PairingStore
     public X509Certificate2 Certificate { get; }
     public PairedDevice[] Devices { get { lock (gate) return devices.ToArray(); } }
 
-    public PairingStore()
+    public PairingStore(string? directory = null)
     {
-        var folder = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "PCController");
+        var folder = directory ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "PCController");
         Directory.CreateDirectory(folder);
         file = Path.Combine(folder, "devices.json");
         devices = File.Exists(file) ? JsonSerializer.Deserialize<List<PairedDevice>>(File.ReadAllText(file)) ?? [] : [];
@@ -60,12 +65,45 @@ internal sealed class PairingStore
         Changed?.Invoke();
     }
 
-    public string Add(string name)
+    public void CompletePairing(string name, string token, string? installationId)
     {
-        var token = Convert.ToHexString(RandomNumberGenerator.GetBytes(32));
-        lock (gate) Persist([.. devices, new(name, Hash(token))]);
+        lock (gate)
+        {
+            var previous = installationId is null ? null : devices.Find(device => device.InstallationId == installationId);
+            var linked = new PairedDevice(name, Hash(token), previous?.ShareScreen == true, installationId, previous?.Alias);
+            Persist([.. devices.Where(device => installationId is null || device.InstallationId != installationId), linked]);
+        }
         Changed?.Invoke();
-        return token;
+    }
+
+    public void SetAlias(string hash, string alias)
+    {
+        alias = alias.Trim();
+        if (alias.Length > 48 || alias.Any(char.IsControl)) throw new ArgumentException("Alias inválido.");
+        lock (gate) Persist(devices.Select(device => device.TokenHash == hash
+            ? device with { Alias = alias.Length == 0 ? null : alias } : device).ToArray());
+        Changed?.Invoke();
+    }
+
+    public void RecordConnection(string hash, string? installationId)
+    {
+        lock (gate)
+        {
+            var index = devices.FindIndex(device => device.TokenHash == hash);
+            if (index < 0) return;
+            var current = devices[index];
+            var identity = current.InstallationId;
+            if (identity is null && installationId is not null && !devices.Exists(device => device.InstallationId == installationId))
+                identity = installationId;
+            var now = DateTimeOffset.UtcNow;
+            if (identity == current.InstallationId && current.LastSeen is { } last && now >= last && now - last < TimeSpan.FromMinutes(1))
+                return;
+            var updated = devices.ToArray();
+            updated[index] = current with { InstallationId = identity, LastSeen = now };
+            try { Persist(updated); }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException) { return; }
+        }
+        Changed?.Invoke();
     }
 
     public void Revoke(string hash)
@@ -304,25 +342,20 @@ internal sealed partial class ControllerServer(PairingStore store, ControllerWin
             return;
         }
 
-        sessionTimeoutForReceipt(approval);
-        var token = store.Add(name);
-        var delivered = false;
-        try
-        {
-            await SendAsync(ws, new { type = "pair.accepted", token }, cancellation);
-            using var receipt = await prematureMessage;
-            delivered = receipt.RootElement.GetProperty("type").GetString() == "pair.received";
-            if (delivered)
-                await ws.CloseOutputAsync(WebSocketCloseStatus.NormalClosure, "Pairing complete", cancellation);
-        }
-        finally
-        {
-            if (!delivered) store.Revoke(PairingStore.Hash(token));
-        }
-
-        static void sessionTimeoutForReceipt(CancellationTokenSource timeout) =>
-            timeout.CancelAfter(TimeSpan.FromSeconds(8));
+        approval.CancelAfter(TimeSpan.FromSeconds(8));
+        var token = Convert.ToHexString(RandomNumberGenerator.GetBytes(32));
+        await SendAsync(ws, new { type = "pair.accepted", token }, cancellation);
+        using var receipt = await prematureMessage;
+        if (receipt.RootElement.GetProperty("type").GetString() != "pair.received") return;
+        store.CompletePairing(name, token, ReadInstallationId(data));
+        await ws.CloseOutputAsync(WebSocketCloseStatus.NormalClosure, "Pairing complete", cancellation);
     }
+
+    private static string? ReadInstallationId(JsonElement data) =>
+        data.TryGetProperty("installationId", out var field) && field.ValueKind == JsonValueKind.String &&
+        field.GetString() is { Length: 32 } id && id.All(Uri.IsHexDigit) ? id.ToUpperInvariant() : null;
+
+    public bool HasActiveController => controller.CurrentCount == 0;
 
     private static async Task<JsonDocument> ReadAsync(WebSocket ws, CancellationToken cancellation)
     {

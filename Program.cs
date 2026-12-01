@@ -51,7 +51,11 @@ internal sealed partial class ControllerWindow : Form
     private readonly Label request = Caption("Esperando solicitudes…");
     private readonly Label pairingCode = Caption("", 16, "Consolas");
     private readonly Label pairingHint = Caption("Comprueba que el código es igual al del celular.");
-    private readonly ListBox devices = new() { Height = 86, DisplayMember = "Name", BorderStyle = BorderStyle.None, IntegralHeight = false };
+    private readonly ListBox devices = new()
+    {
+        Height = 86, DisplayMember = nameof(PairedDevice.DisplayName), BorderStyle = BorderStyle.None,
+        IntegralHeight = false, HorizontalScrollbar = true,
+    };
     private readonly Button accept = ActionButton("Aceptar vínculo", primary: true);
     private readonly Button reject = ActionButton("Rechazar");
     private readonly Label discoveryStatus = Caption("Disponible en la red local");
@@ -59,7 +63,7 @@ internal sealed partial class ControllerWindow : Form
     private readonly System.Windows.Forms.Timer pairingExpiry = new() { Interval = 60_000 };
     private readonly NotifyIcon tray;
     private readonly ToolStripMenuItem stopSharing = new("Detener vista de pantalla") { Enabled = false };
-    private readonly CheckBox allowScreen = new() { Text = "Permitir ver el monitor principal", AutoSize = true };
+    private readonly CheckBox allowScreen = new ScreenPermissionCheckBox() { Text = "Permitir ver el monitor principal", AutoSize = true };
     private readonly Label sharingStatus = Caption("Vista de pantalla inactiva");
     private int sharingCount;
     private long previewEpoch;
@@ -199,12 +203,13 @@ internal sealed partial class ControllerWindow : Form
     }
     private void RefreshDevices()
     {
-        var selected = (devices.SelectedItem as PairedDevice)?.TokenHash;
+        var selected = devices.SelectedItem as PairedDevice;
         var paired = store.Devices;
         devices.Items.Clear();
         devices.Items.AddRange(paired.Cast<object>().ToArray());
         if (selected is not null)
-            devices.SelectedIndex = Array.FindIndex(paired, device => device.TokenHash == selected);
+            devices.SelectedIndex = Array.FindIndex(paired, device => device.TokenHash == selected.TokenHash ||
+                selected.InstallationId is not null && device.InstallationId == selected.InstallationId);
     }
 
     public void UpdateSharing(int change)

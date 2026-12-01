@@ -24,7 +24,7 @@ internal sealed partial class ControllerWindow
         ForeColor = TextColor;
 
         var layout = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, RowCount = 1 };
-        layout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 216));
+        layout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 220));
         layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
         layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
         var sidebar = Stack(Side);
@@ -80,11 +80,14 @@ internal sealed partial class ControllerWindow
         content.Controls.Add(Section("DISPOSITIVOS VINCULADOS", 19));
         devices.BackColor = Canvas;
         devices.ForeColor = TextColor;
-        devices.Width = 360;
         devices.AccessibleName = "Celulares vinculados";
+        var deviceDetails = Caption("Selecciona un celular.");
+        deviceDetails.ForeColor = Muted;
         content.Controls.Add(devices);
+        content.Controls.Add(deviceDetails);
+        var alias = ActionButton("Cambiar alias");
         var revoke = ActionButton("Quitar acceso");
-        revoke.Enabled = false;
+        alias.Enabled = revoke.Enabled = false;
         allowScreen.Enabled = false;
         allowScreen.ForeColor = TextColor;
         var syncingScreenPermission = false;
@@ -97,8 +100,15 @@ internal sealed partial class ControllerWindow
         devices.SelectedIndexChanged += (_, _) =>
         {
             var selected = devices.SelectedItem as PairedDevice;
-            revoke.Enabled = allowScreen.Enabled = selected is not null;
+            alias.Enabled = revoke.Enabled = allowScreen.Enabled = selected is not null;
             SyncScreenPermission(selected);
+            deviceDetails.Text = selected is null ? "Selecciona un celular." : selected.LastSeen is { } seen
+                ? $"Última conexión: {seen.ToLocalTime():g}"
+                : "Aún no se registró una conexión para este vínculo.";
+        };
+        alias.Click += (_, _) =>
+        {
+            if (devices.SelectedItem is PairedDevice selected) EditAlias(selected);
         };
         allowScreen.CheckedChanged += (_, _) =>
         {
@@ -115,7 +125,9 @@ internal sealed partial class ControllerWindow
         {
             if (devices.SelectedItem is PairedDevice device) store.Revoke(device.TokenHash);
         };
-        content.Controls.Add(revoke);
+        var deviceActions = ButtonRow();
+        deviceActions.Controls.AddRange([alias, revoke]);
+        content.Controls.Add(deviceActions);
         sharingStatus.ForeColor = Muted;
         content.Controls.AddRange([allowScreen, sharingStatus]);
 
@@ -142,6 +154,30 @@ internal sealed partial class ControllerWindow
         exit.Click += (_, _) => { exiting = true; Close(); };
         content.Controls.Add(exit);
 
+        void ResizeColumns()
+        {
+            var sideWidth = Math.Clamp(layout.ClientSize.Width / 3, LogicalToDeviceUnits(220), LogicalToDeviceUnits(360));
+            var column = layout.ColumnStyles[0];
+            if (column.Width != sideWidth) column.Width = sideWidth;
+        }
+        layout.SizeChanged += (_, _) => ResizeColumns();
+        void ResizeSidebarLabels()
+        {
+            var width = Math.Max(1, sidebar.ClientSize.Width - sidebar.Padding.Horizontal - SystemInformation.VerticalScrollBarWidth);
+            discoveryStatus.MaximumSize = new Size(width, 0);
+            machine.Font = TextRenderer.MeasureText(machine.Text, mainNameFont).Width <= width ? mainNameFont : compactNameFont;
+            machine.Size = new Size(width, TextRenderer.MeasureText("Mg", machine.Font).Height + LogicalToDeviceUnits(2));
+        }
+        sidebar.ClientSizeChanged += (_, _) => ResizeSidebarLabels();
+        content.ClientSizeChanged += (_, _) =>
+        {
+            var width = Math.Max(1, content.ClientSize.Width - content.Padding.Horizontal - SystemInformation.VerticalScrollBarWidth);
+            request.MaximumSize = deviceDetails.MaximumSize = new Size(width, 0);
+            devices.Width = width;
+        };
+        ResizeColumns();
+        ResizeSidebarLabels();
+
         static void WireCopy(Label address, Button copy)
         {
             copy.Click += (_, _) =>
@@ -149,6 +185,86 @@ internal sealed partial class ControllerWindow
                 try { Clipboard.SetText(address.Text); copy.Text = "Dirección copiada"; }
                 catch (System.Runtime.InteropServices.ExternalException) { copy.Text = "Volver a copiar"; }
             };
+        }
+    }
+
+    private void EditAlias(PairedDevice device)
+    {
+        using var dialog = new Form
+        {
+            Text = "Cambiar alias",
+            StartPosition = FormStartPosition.CenterParent,
+            FormBorderStyle = FormBorderStyle.FixedDialog,
+            ClientSize = new Size(420, 188),
+            MinimizeBox = false, MaximizeBox = false, ShowInTaskbar = false,
+            AutoScaleMode = AutoScaleMode.Dpi, BackColor = Canvas, ForeColor = TextColor, Font = Font,
+        };
+        var content = Stack(Canvas);
+        var input = new TextBox
+        {
+            Width = 350, MaxLength = 48, Text = device.Alias ?? "", PlaceholderText = device.Name,
+            AccessibleName = "Alias del celular", BackColor = Side, ForeColor = TextColor,
+        };
+        var cancel = ActionButton("Cancelar");
+        cancel.DialogResult = DialogResult.Cancel;
+        var save = ActionButton("Guardar alias", primary: true);
+        save.DialogResult = DialogResult.OK;
+        var actions = ButtonRow();
+        actions.Controls.AddRange([cancel, save]);
+        content.Controls.AddRange([Caption("Alias del celular"), input, Caption("Déjalo vacío para usar el nombre original."), actions]);
+        dialog.Controls.Add(content);
+        dialog.AcceptButton = save;
+        dialog.CancelButton = cancel;
+        dialog.ActiveControl = input;
+        input.SelectAll();
+        if (dialog.ShowDialog(this) != DialogResult.OK) return;
+        try { store.SetAlias(device.TokenHash, input.Text); }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or ArgumentException)
+        {
+            MessageBox.Show(this, "No se pudo guardar el alias.", Text, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+        }
+    }
+
+    private sealed class ScreenPermissionCheckBox : CheckBox
+    {
+        public ScreenPermissionCheckBox()
+        {
+            FlatStyle = FlatStyle.Flat;
+            UseVisualStyleBackColor = false;
+            SetStyle(ControlStyles.UserPaint | ControlStyles.OptimizedDoubleBuffer, true);
+            CheckedChanged += (_, _) => Invalidate();
+        }
+
+        public override Size GetPreferredSize(Size proposedSize)
+        {
+            var size = base.GetPreferredSize(proposedSize);
+            return new Size(size.Width + LogicalToDeviceUnits(10), size.Height);
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            var size = LogicalToDeviceUnits(14);
+            var box = new Rectangle(1, (Height - size) / 2, size, size);
+            var contrast = SystemInformation.HighContrast;
+            e.Graphics.Clear(contrast ? SystemColors.Window : BackColor);
+            var text = contrast ? SystemColors.WindowText : Enabled ? TextColor : Muted;
+            var mark = contrast ? SystemColors.Highlight : Accent;
+            using var border = new Pen(Enabled ? mark : text);
+            using var fill = new SolidBrush(mark);
+            if (Checked)
+            {
+                e.Graphics.FillRectangle(fill, box);
+                using var check = new Pen(contrast ? SystemColors.HighlightText : Canvas, LogicalToDeviceUnits(2));
+                e.Graphics.DrawLines(check,
+                    [new(box.Left + size / 5, box.Top + size / 2), new(box.Left + size / 2, box.Bottom - size / 4),
+                     new(box.Right - size / 6, box.Top + size / 4)]);
+            }
+            else e.Graphics.DrawRectangle(border, box);
+            var left = box.Right + LogicalToDeviceUnits(6);
+            var label = new Rectangle(left, 0, Math.Max(0, Width - left), Height);
+            TextRenderer.DrawText(e.Graphics, Text, Font, label, text,
+                TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+            if (Focused && ShowFocusCues) ControlPaint.DrawFocusRectangle(e.Graphics, label);
         }
     }
 
@@ -176,7 +292,7 @@ internal sealed partial class ControllerWindow
     {
         using var dialog = new Form
         {
-            Text = "Configurar red privada",
+            Text = "Configurar conexión",
             StartPosition = FormStartPosition.CenterParent,
             FormBorderStyle = FormBorderStyle.FixedDialog,
             MaximizeBox = false,
@@ -203,19 +319,19 @@ internal sealed partial class ControllerWindow
         var actions = ButtonRow();
         actions.Controls.AddRange([cancel, save]);
         content.Controls.AddRange([
-            Caption("Usa el mando desde fuera de casa", 15),
-            Step("1. Instala y conecta Tailscale en este PC y en Android con la misma cuenta. Primero vincula el celular desde el Wi-Fi de casa."),
-            Step("2. Elige el adaptador de Tailscale abajo. Guarda y copia la dirección privada que aparece en PC Controller."),
-            Step("3. En Android abre Configurar red privada, pega esa dirección y verifica. Prueba con datos móviles y comprueba que el mando indique «Red privada»."),
+            Caption("Wi-Fi de casa o del celular", 15),
+            Step("Para compartir datos, activa el punto de acceso Wi-Fi en el celular y conecta este PC a ese Wi-Fi. En Android abre PC Controller y toca Compartir datos."),
+            Step("Si el PC está conectado por cable y por Wi-Fi al mismo tiempo, elige Wi-Fi abajo y guarda. Usa Dirección local si Android no encuentra el equipo."),
+            Section(local.Enabled ? "ADAPTADOR LOCAL" : "ADAPTADOR LOCAL CONFIGURADO CON --LAN", 8),
+            local,
+            Caption("Desde otra red", 15),
+            Step("Vincula primero el celular en una red local. Conecta Tailscale en ambos dispositivos con la misma cuenta, elige Tailscale abajo y guarda. En Android abre Configurar red privada y pega la dirección privada del PC."),
             Section(vpn.Enabled ? "ADAPTADOR PRIVADO · TAILSCALE" : "ADAPTADOR PRIVADO CONFIGURADO CON --VPN", 10),
             vpn,
         ]);
         if (!addresses.Any(item => item.Vpn))
             content.Controls.Add(Step("Tailscale aún no aparece. Conéctalo y vuelve a abrir esta ventana."));
-        content.Controls.AddRange([
-            Section(local.Enabled ? "ADAPTADOR LOCAL" : "ADAPTADOR LOCAL CONFIGURADO CON --LAN", 8),
-            local, actions,
-        ]);
+        content.Controls.Add(actions);
         dialog.Controls.Add(content);
         dialog.AcceptButton = save;
         dialog.CancelButton = cancel;
