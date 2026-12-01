@@ -76,7 +76,7 @@ internal sealed class PairingStore
     }
 }
 
-internal sealed class ControllerServer(PairingStore store, ControllerWindow window)
+internal sealed class ControllerServer(PairingStore store, ControllerWindow window, AccessNetwork network)
 {
     private readonly CancellationTokenSource stopping = new();
     private readonly SemaphoreSlim controller = new(1, 1);
@@ -89,6 +89,12 @@ internal sealed class ControllerServer(PairingStore store, ControllerWindow wind
         if (!context.WebSockets.IsWebSocketRequest || context.Request.Path != "/control")
         {
             context.Response.StatusCode = 404;
+            return;
+        }
+        var route = network.Classify(context.Connection.LocalIpAddress, context.Connection.RemoteIpAddress);
+        if (route is null)
+        {
+            context.Response.StatusCode = 403;
             return;
         }
         using var ws = await context.WebSockets.AcceptWebSocketAsync();
@@ -114,6 +120,11 @@ internal sealed class ControllerServer(PairingStore store, ControllerWindow wind
             switch (data.GetProperty("type").GetString())
             {
                 case "pair.request":
+                    if (route != "lan")
+                    {
+                        await SendAsync(ws, new { type = "pair.denied", reason = "Vincula el celular en la red local del PC." }, cancellation);
+                        return;
+                    }
                     session.CancelAfter(TimeSpan.FromSeconds(65));
                     await PairAsync(ws, data, context.Connection.RemoteIpAddress?.ToString() ?? "local", cancellation);
                     return;
@@ -135,17 +146,25 @@ internal sealed class ControllerServer(PairingStore store, ControllerWindow wind
             }
             store.Changed += CheckRevocation;
             CheckRevocation();
-            var wake = WakeTarget.ForAddress(context.Connection.LocalIpAddress);
-            await SendAsync(ws, new { type = "ready", wake }, cancellation);
+            var wake = route == "lan" ? WakeTarget.ForAddress(context.Connection.LocalIpAddress) : null;
+            var powerEnabled = window.PowerEnabled;
+            await SendAsync(ws, new { type = "ready", wake, route, capabilities = new { power = true, privateRoutes = true }, powerEnabled }, cancellation);
             PowerConfirmation? power = null;
             while (!cancellation.IsCancellationRequested)
             {
                 session.CancelAfter(TimeSpan.FromSeconds(10));
                 using var action = await ReadAsync(ws, cancellation);
+                cancellation.ThrowIfCancellationRequested();
                 var payload = action.RootElement;
                 switch (payload.GetProperty("type").GetString())
                 {
                     case "ping":
+                        if (network.Classify(context.Connection.LocalIpAddress, context.Connection.RemoteIpAddress) != route) return;
+                        if (powerEnabled != window.PowerEnabled)
+                        {
+                            powerEnabled = window.PowerEnabled;
+                            await SendAsync(ws, new { type = "power.state", powerEnabled }, cancellation);
+                        }
                         await SendAsync(ws, new { type = "pong" }, cancellation);
                         break;
                     case "clipboard.read":
@@ -154,8 +173,10 @@ internal sealed class ControllerServer(PairingStore store, ControllerWindow wind
                         break;
                     case "power.prepare":
                         var actionName = payload.GetProperty("action").GetString();
-                        power = window.PowerEnabled && actionName is "shutdown" or "restart" or "sleep"
-                            ? new PowerConfirmation(actionName, Convert.ToHexString(RandomNumberGenerator.GetBytes(16)), Environment.TickCount64 + 15_000)
+                        var permission = window.PowerState;
+                        power = (permission & 1) != 0 && actionName is "shutdown" or "restart" or "sleep"
+                            ? new PowerConfirmation(actionName, Convert.ToHexString(RandomNumberGenerator.GetBytes(16)),
+                                Environment.TickCount64 + 15_000, permission)
                             : null;
                         if (power is null)
                             await SendAsync(ws, new { type = "notice", message = "Activa los controles de energía en la app de Windows." }, cancellation);
@@ -165,7 +186,8 @@ internal sealed class ControllerServer(PairingStore store, ControllerWindow wind
                     case "power.confirm":
                         var requested = power;
                         power = null;
-                        if (requested is null || !window.PowerEnabled || Environment.TickCount64 > requested.Expires
+                        if (requested is null || requested.Permission != window.PowerState ||
+                            Environment.TickCount64 > requested.Expires
                             || payload.GetProperty("nonce").GetString() != requested.Nonce)
                         {
                             await SendAsync(ws, new { type = "notice", message = "La confirmación ya no es válida." }, cancellation);
@@ -174,6 +196,9 @@ internal sealed class ControllerServer(PairingStore store, ControllerWindow wind
                         await SendAsync(ws, new { type = "notice", message = "Solicitud de energía enviada a Windows." }, cancellation);
                         if (!await WindowsPower.RunAsync(requested.Action, cancellation))
                             await SendAsync(ws, new { type = "notice", message = "Windows no pudo ejecutar la acción de energía." }, cancellation);
+                        break;
+                    case "power.cancel":
+                        power = null;
                         break;
                     default:
                         WindowsInput.Apply(payload, held);
@@ -197,7 +222,7 @@ internal sealed class ControllerServer(PairingStore store, ControllerWindow wind
         }
     }
 
-    private sealed record PowerConfirmation(string Action, string Nonce, long Expires);
+    private sealed record PowerConfirmation(string Action, string Nonce, long Expires, long Permission);
 
     private async Task ClipboardAsync(WebSocket ws, JsonElement payload, CancellationToken cancellation)
     {

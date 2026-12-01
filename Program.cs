@@ -1,126 +1,74 @@
-using System.Net;
-using System.Net.NetworkInformation;
-using System.Net.Sockets;
-using Makaretu.Dns;
-using Microsoft.AspNetCore.Server.Kestrel.Core;
+using System.Security;
 
 internal static class Program
 {
     [STAThread]
     private static void Main()
     {
-        var args = Environment.GetCommandLineArgs();
-        var port = args.Length == 3 && args[1] == "--port" &&
-            int.TryParse(args[2], out var requestedPort) && requestedPort is >= 1024 and <= 65535
-            ? requestedPort : 45873;
-        using var mutex = new Mutex(true, $@"Local\PCController.Desktop.{port}", out var first);
-        if (!first) return;
-
         ApplicationConfiguration.Initialize();
-        var store = new PairingStore();
-        using var window = new ControllerWindow(store, port);
-        var server = new ControllerServer(store, window);
-        var builder = WebApplication.CreateSlimBuilder();
-        builder.Logging.ClearProviders();
-        builder.WebHost.ConfigureKestrel(options =>
+        var args = Environment.GetCommandLineArgs()[1..];
+        var selection = AccessSelection.Load();
+        AccessNetwork network;
+        try { network = AccessNetwork.Parse(args, selection); }
+        catch (ArgumentException error)
         {
-            options.Limits.MaxConcurrentConnections = 24;
-            options.Listen(IPAddress.Any, port, listener =>
-            {
-                listener.Protocols = HttpProtocols.Http1;
-                listener.UseHttps(store.Certificate);
-            });
-        });
-        var app = builder.Build();
-        app.UseWebSockets();
-        app.Map("/control", server.ConnectAsync);
-        try
-        {
-            app.StartAsync().GetAwaiter().GetResult();
-        }
-        catch (IOException)
-        {
-            MessageBox.Show($"No se pudo abrir el puerto {port}. Comprueba que solo haya una instancia abierta.",
-                "PC Controller", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            MessageBox.Show(error.Message, "PC Controller", MessageBoxButtons.OK, MessageBoxIcon.Error);
             return;
         }
-        using var discovery = new ServiceDiscovery();
-        try
+        using var mutex = new Mutex(true, $@"Local\PCController.Desktop.{network.Port}", out var first);
+        if (!first) return;
+
+        var store = new PairingStore();
+        using var window = new ControllerWindow(store, network, selection);
+        using var desktop = new ApplicationContext(window);
+        using var host = new NetworkHost(store, window);
+        using var refresh = new System.Windows.Forms.Timer { Interval = 3000 };
+        void RefreshNetwork() => host.Update(AccessNetwork.Parse(args, selection));
+        window.SelectionChanged += updated =>
         {
-            if (port == 45873)
-                discovery.Advertise(new ServiceProfile(Environment.MachineName, "_pccontroller._tcp", (ushort)port));
-        }
-        catch (SocketException)
-        {
-            window.ShowDiscoveryUnavailable();
-        }
-        try
-        {
-            Application.Run(window);
-        }
-        finally
-        {
-            server.Stop();
-            app.StopAsync(TimeSpan.FromSeconds(2)).GetAwaiter().GetResult();
-            app.DisposeAsync().AsTask().GetAwaiter().GetResult();
-        }
+            selection = updated;
+            host.Update(AccessNetwork.Parse(args, selection), refreshStatus: true);
+        };
+        refresh.Tick += (_, _) => RefreshNetwork();
+        RefreshNetwork();
+        refresh.Start();
+        if (!network.StartInTray) window.Show();
+        // Application.Run(Form) would show the window even when Windows starts it at sign-in.
+        Application.Run(desktop);
     }
 }
 
-internal sealed class ControllerWindow : Form
+internal sealed partial class ControllerWindow : Form
 {
     private readonly PairingStore store;
-    private readonly Label request = new() { AutoSize = true, Text = "Esperando solicitudes…" };
-    private readonly ListBox devices = new() { Width = 425, Height = 100, DisplayMember = "Name" };
-    private readonly Button accept = new() { Text = "Aceptar", Enabled = false };
-    private readonly Button reject = new() { Text = "Rechazar", Enabled = false };
-    private readonly Label discoveryStatus = new() { AutoSize = true, Text = "Descubrimiento en la red local activo" };
+    private readonly DesktopPreferences preferences = new();
+    private AccessSelection selection;
+    public event Action<AccessSelection>? SelectionChanged;
+    private readonly Label request = Caption("Esperando solicitudes…");
+    private readonly Label pairingCode = Caption("", 16, "Consolas");
+    private readonly Label pairingHint = Caption("Comprueba que el código es igual al del celular.");
+    private readonly ListBox devices = new() { Height = 86, DisplayMember = "Name", BorderStyle = BorderStyle.None, IntegralHeight = false };
+    private readonly Button accept = ActionButton("Aceptar vínculo", primary: true);
+    private readonly Button reject = ActionButton("Rechazar");
+    private readonly Label discoveryStatus = Caption("Disponible en la red local");
     private TaskCompletionSource<bool>? pending;
     private readonly System.Windows.Forms.Timer pairingExpiry = new() { Interval = 60_000 };
     private readonly NotifyIcon tray;
     private readonly CheckBox allowPower = new() { Text = "Permitir apagar, reiniciar y suspender desde el móvil", AutoSize = true };
-    private volatile bool powerEnabled;
-    public bool PowerEnabled => powerEnabled;
+    private readonly CheckBox rememberPower = new() { Text = "Recordar este permiso en el PC", AutoSize = true };
+    // Each change increments the revision. The low bit also represents the current permission.
+    private long powerState;
+    public long PowerState => Interlocked.Read(ref powerState);
+    public bool PowerEnabled => (PowerState & 1) != 0;
     private bool exiting;
 
-    public ControllerWindow(PairingStore store, int port)
+    public ControllerWindow(PairingStore store, AccessNetwork network, AccessSelection selection)
     {
         this.store = store;
+        this.selection = selection;
         Text = "PC Controller";
-        ClientSize = new Size(490, 450);
-        StartPosition = FormStartPosition.CenterScreen;
-        Font = new Font("Segoe UI", 11);
-        var layout = new FlowLayoutPanel
-        {
-            Dock = DockStyle.Fill, FlowDirection = FlowDirection.TopDown,
-            Padding = new Padding(22), WrapContents = false, AutoScroll = true
-        };
-        layout.Controls.Add(new Label { Text = Environment.MachineName, Font = new Font(Font, FontStyle.Bold), AutoSize = true });
-        var addresses = NetworkInterface.GetAllNetworkInterfaces()
-            .Where(adapter => adapter.OperationalStatus == OperationalStatus.Up)
-            .SelectMany(adapter => adapter.GetIPProperties().UnicastAddresses)
-            .Select(address => address.Address)
-            .Where(address => address.AddressFamily == AddressFamily.InterNetwork && !IPAddress.IsLoopback(address));
-        layout.Controls.Add(new Label { Text = $"Conexión manual: {string.Join(" / ", addresses)} · puerto {port}", AutoSize = true, MaximumSize = new Size(435, 0) });
-        layout.Controls.Add(discoveryStatus);
-        layout.Controls.Add(request);
-        var actions = new FlowLayoutPanel { AutoSize = true };
-        actions.Controls.AddRange([accept, reject]);
-        layout.Controls.Add(actions);
-        layout.Controls.Add(new Label { Text = "Celulares vinculados", AutoSize = true });
-        layout.Controls.Add(devices);
-        var revoke = new Button { Text = "Quitar acceso", AutoSize = true };
-        revoke.Click += (_, _) =>
-        {
-            if (devices.SelectedItem is PairedDevice device) store.Revoke(device.TokenHash);
-        };
-        layout.Controls.Add(revoke);
-        layout.Controls.Add(allowPower);
-        allowPower.CheckedChanged += (_, _) => powerEnabled = allowPower.Checked;
-        var exit = new Button { Text = "Salir de PC Controller", AutoSize = true };
-        exit.Click += (_, _) => { exiting = true; Close(); };
-        layout.Controls.Add(exit);
-        Controls.Add(layout);
+        Icon = BrandIcon;
+        BuildInterface(network);
         accept.Click += (_, _) => CompletePending(true);
         reject.Click += (_, _) => CompletePending(false);
         pairingExpiry.Tick += (_, _) => CompletePending(false);
@@ -131,8 +79,13 @@ internal sealed class ControllerWindow : Form
         RefreshDevices();
         var menu = new ContextMenuStrip();
         menu.Items.Add("Abrir", null, (_, _) => Reveal());
+        menu.Items.Add("Buscar actualizaciones", null, async (_, _) =>
+        {
+            Reveal();
+            await CheckForUpdatesAsync(manual: true);
+        });
         menu.Items.Add("Salir", null, (_, _) => { exiting = true; Close(); });
-        tray = new NotifyIcon { Icon = SystemIcons.Application, Text = "PC Controller", Visible = true, ContextMenuStrip = menu };
+        tray = new NotifyIcon { Icon = BrandIcon, Text = "PC Controller", Visible = true, ContextMenuStrip = menu };
         tray.DoubleClick += (_, _) => Reveal();
         FormClosing += (_, args) =>
         {
@@ -140,14 +93,53 @@ internal sealed class ControllerWindow : Form
         };
         FormClosed += (_, _) =>
         {
+            updateTimer.Dispose();
             CompletePending(false);
             pairingExpiry.Dispose();
             tray.Dispose();
         };
         _ = Handle;
+        updateTimer.Tick += async (_, _) => await CheckForUpdatesAsync();
+        Shown += async (_, _) => await CheckForUpdatesAsync();
+        updateTimer.Start();
     }
 
-    public void ShowDiscoveryUnavailable() => discoveryStatus.Text = "Usa la dirección IP para conectar.";
+    private void SetPowerPreferences()
+    {
+        if (PowerEnabled != allowPower.Checked) Interlocked.Increment(ref powerState);
+        try
+        {
+            if (preferences.RememberPower || rememberPower.Checked)
+                preferences.SavePower(rememberPower.Checked, allowPower.Checked);
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        {
+            MessageBox.Show(this, "No se pudo guardar el permiso de energía. Revisa los permisos de almacenamiento.",
+                "PC Controller", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+        }
+    }
+
+    private void ConfigureSignIn(CheckBox start, AccessNetwork network)
+    {
+        try
+        {
+            start.Checked = DesktopPreferences.StartAtSignIn;
+            start.Click += (_, _) =>
+            {
+                try { DesktopPreferences.SetStartAtSignIn(start.Checked, network); }
+                catch (Exception error) when (error is IOException or UnauthorizedAccessException or SecurityException or InvalidOperationException)
+                {
+                    start.Checked = !start.Checked;
+                    MessageBox.Show(this, "Windows no pudo cambiar el inicio al entrar.",
+                        "PC Controller", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                }
+            };
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or SecurityException)
+        {
+            start.Enabled = false;
+        }
+    }
 
     public async Task<bool> ApproveAsync(string name, string code, CancellationToken cancellation)
     {
@@ -158,8 +150,9 @@ internal sealed class ControllerWindow : Form
             if (pending != null || cancellation.IsCancellationRequested) { answer.TrySetResult(false); return; }
             pending = answer;
             pairingExpiry.Start();
-            request.Text = $"{name} solicita acceso.\nComprueba el código: {code}";
-            accept.Enabled = reject.Enabled = true;
+            request.Text = $"{name} solicita acceso";
+            pairingCode.Text = code;
+            SetPairingVisible(true);
             Reveal();
         }, cancellation);
         try { return await answer.Task.WaitAsync(cancellation); }
@@ -175,7 +168,7 @@ internal sealed class ControllerWindow : Form
         var current = pending;
         pending = null;
         pairingExpiry.Stop();
-        accept.Enabled = reject.Enabled = false;
+        SetPairingVisible(false);
         request.Text = "Esperando solicitudes…";
         current?.TrySetResult(approved);
     }

@@ -5,9 +5,12 @@
     <UseWindowsForms>true</UseWindowsForms>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
-    <Version>0.1.0</Version>
+    <Version>0.2.2</Version>
+    <ApplicationIcon>assets/pc-controller.ico</ApplicationIcon>
   </PropertyGroup>
   <ItemGroup>
     <PackageReference Include="Makaretu.Dns.Multicast" Version="0.27.0" />
+    <Compile Remove="tests/**/*.cs" />
+    <EmbeddedResource Include="assets/pc-controller.ico" LogicalName="PCController.Brand.ico" />
   </ItemGroup>
 </Project>

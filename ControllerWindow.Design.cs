@@ -1,0 +1,257 @@
+internal sealed partial class ControllerWindow
+{
+    private static readonly Color Canvas = Color.FromArgb(16, 20, 27);
+    private static readonly Color Side = Color.FromArgb(17, 24, 35);
+    private static readonly Color Line = Color.FromArgb(40, 50, 65);
+    private static readonly Color TextColor = Color.FromArgb(244, 246, 250);
+    private static readonly Color Muted = Color.FromArgb(174, 187, 207);
+    private static readonly Color Accent = Color.FromArgb(168, 201, 255);
+    private static readonly Icon BrandIcon = LoadBrandIcon();
+    private readonly FlowLayoutPanel pairingActions = ButtonRow();
+    private readonly Label lanAddress = Caption("", 10, "Consolas");
+    private readonly Label vpnAddress = Caption("", 10, "Consolas");
+    private readonly Button copyLan = ActionButton("Copiar dirección");
+    private readonly Button copyVpn = ActionButton("Copiar dirección");
+
+    private void BuildInterface(AccessNetwork network)
+    {
+        AutoScaleMode = AutoScaleMode.Dpi;
+        Font = new Font("Segoe UI", 10);
+        ClientSize = new Size(720, 566);
+        MinimumSize = new Size(710, 450);
+        StartPosition = FormStartPosition.CenterScreen;
+        BackColor = Canvas;
+        ForeColor = TextColor;
+
+        var layout = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, RowCount = 1 };
+        layout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 216));
+        layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+        var sidebar = Stack(Side);
+        var content = Stack(Canvas);
+        layout.Controls.Add(sidebar, 0, 0);
+        layout.Controls.Add(content, 1, 0);
+        Controls.Add(layout);
+
+        using var mark = new Icon(BrandIcon, 32, 32);
+        var logo = mark.ToBitmap();
+        var brand = new PictureBox
+        {
+            Image = logo, Size = new Size(32, 32), Margin = new Padding(0, 0, 0, 12),
+            SizeMode = PictureBoxSizeMode.Zoom, AccessibleName = "PC Controller",
+        };
+        brand.Disposed += (_, _) => logo.Dispose();
+        sidebar.Controls.Add(brand);
+        sidebar.Controls.Add(Section("EQUIPO LOCAL"));
+        var machine = Caption(Environment.MachineName, 22);
+        machine.MaximumSize = new Size(170, 0);
+        sidebar.Controls.Add(machine);
+        discoveryStatus.ForeColor = Accent;
+        discoveryStatus.MaximumSize = new Size(170, 0);
+        sidebar.Controls.Add(discoveryStatus);
+        sidebar.Controls.Add(Section("DIRECCIÓN LOCAL", 23));
+        sidebar.Controls.AddRange([lanAddress, copyLan]);
+        sidebar.Controls.Add(Section("RED PRIVADA", 16));
+        sidebar.Controls.AddRange([vpnAddress, copyVpn]);
+        WireCopy(lanAddress, copyLan);
+        WireCopy(vpnAddress, copyVpn);
+        var configure = ActionButton("Configurar red");
+        configure.Click += (_, _) => ConfigureNetwork(network.LaunchArguments);
+        sidebar.Controls.Add(configure);
+        updateButton.Visible = false;
+        updateButton.Click += (_, _) => ShowUpdate();
+        sidebar.Controls.Add(updateButton);
+
+        content.Controls.Add(Section("VINCULACIÓN"));
+        request.Font = new Font("Segoe UI", 13);
+        request.MaximumSize = new Size(390, 0);
+        pairingCode.ForeColor = Accent;
+        pairingHint.ForeColor = Muted;
+        content.Controls.AddRange([request, pairingHint, pairingCode, pairingActions]);
+        pairingActions.Controls.AddRange([reject, accept]);
+        SetPairingVisible(false);
+
+        content.Controls.Add(Section("DISPOSITIVOS VINCULADOS", 19));
+        devices.BackColor = Canvas;
+        devices.ForeColor = TextColor;
+        devices.Width = 360;
+        devices.AccessibleName = "Celulares vinculados";
+        content.Controls.Add(devices);
+        var revoke = ActionButton("Quitar acceso");
+        revoke.Enabled = false;
+        devices.SelectedIndexChanged += (_, _) => revoke.Enabled = devices.SelectedItem is PairedDevice;
+        revoke.Click += (_, _) =>
+        {
+            if (devices.SelectedItem is PairedDevice device) store.Revoke(device.TokenHash);
+        };
+        content.Controls.Add(revoke);
+
+        content.Controls.Add(Section("ENERGÍA", 17));
+        allowPower.Text = "Permitir controles de energía";
+        allowPower.ForeColor = TextColor;
+        allowPower.Margin = new Padding(0, 1, 0, 4);
+        powerState = preferences.InitialPower ? 1 : 0;
+        allowPower.Checked = PowerEnabled;
+        rememberPower.Checked = preferences.RememberPower;
+        rememberPower.ForeColor = TextColor;
+        allowPower.CheckedChanged += (_, _) => SetPowerPreferences();
+        rememberPower.CheckedChanged += (_, _) => SetPowerPreferences();
+        content.Controls.AddRange([allowPower, rememberPower]);
+        var hint = Caption("Suspender, reiniciar o apagar desde el celular.");
+        hint.ForeColor = Muted;
+        content.Controls.Add(hint);
+        content.Controls.Add(Section("INICIO", 14));
+        var start = new CheckBox { Text = "Abrir en la bandeja al entrar en Windows", AutoSize = true, ForeColor = TextColor };
+        ConfigureSignIn(start, network);
+        content.Controls.Add(start);
+        var exit = ActionButton("Salir de PC Controller");
+        exit.Margin = new Padding(0, 12, 0, 0);
+        exit.Click += (_, _) => { exiting = true; Close(); };
+        content.Controls.Add(exit);
+
+        static void WireCopy(Label address, Button copy)
+        {
+            copy.Click += (_, _) =>
+            {
+                try { Clipboard.SetText(address.Text); copy.Text = "Dirección copiada"; }
+                catch (System.Runtime.InteropServices.ExternalException) { copy.Text = "Volver a copiar"; }
+            };
+        }
+    }
+
+    public void UpdateNetwork(AccessNetwork network, bool listening, bool discovered)
+    {
+        lanAddress.Text = network.Lan is { } lan ? $"{lan.Address}:{network.Port}" :
+            network.Loopback ? $"127.0.0.1:{network.Port}" : "Sin IPv4 local";
+        vpnAddress.Text = network.Vpn is { } vpn ? $"{vpn.Address}:{network.Port}" :
+            selection.VpnAdapterId is not null || network.LaunchArguments.Contains("--vpn") ? "Esperando adaptador" : "Desactivada";
+        copyLan.Enabled = listening && (network.Lan is not null || network.Loopback);
+        copyVpn.Enabled = listening && network.Vpn is not null;
+        copyLan.Text = copyVpn.Text = "Copiar dirección";
+        discoveryStatus.Text = discovered ? "Disponible en la red local" :
+            listening ? "Conexión por dirección IP" : network.Lan is null && network.Vpn is null && !network.Loopback ?
+            "Selecciona una red local" : $"Esperando el puerto {network.Port}";
+    }
+
+    private sealed record AdapterOption(string Label, string? Id)
+    {
+        public override string ToString() => Label;
+    }
+
+    private void ConfigureNetwork(string[] arguments)
+    {
+        using var dialog = new Form
+        {
+            Text = "Red de PC Controller",
+            StartPosition = FormStartPosition.CenterParent,
+            FormBorderStyle = FormBorderStyle.FixedDialog,
+            MaximizeBox = false,
+            MinimizeBox = false,
+            ShowInTaskbar = false,
+            AutoScaleMode = AutoScaleMode.Dpi,
+            ClientSize = new Size(444, 248),
+            BackColor = Canvas,
+            ForeColor = TextColor,
+            Font = Font,
+        };
+        var content = Stack(Canvas);
+        var addresses = AccessNetwork.Addresses();
+        var local = Choose("Automática", selection.LanAdapterId, addresses.Where(item => item.Lan));
+        var vpn = Choose("Desactivada", selection.VpnAdapterId, addresses.Where(item => item.Vpn));
+        local.Enabled = !arguments.Contains("--lan");
+        vpn.Enabled = !arguments.Contains("--vpn");
+        var cancel = ActionButton("Cancelar");
+        cancel.DialogResult = DialogResult.Cancel;
+        var save = ActionButton("Guardar", primary: true);
+        save.DialogResult = DialogResult.OK;
+        var actions = ButtonRow();
+        actions.Controls.AddRange([cancel, save]);
+        content.Controls.AddRange([Caption(local.Enabled ? "Adaptador local" : "Adaptador local configurado con --lan"),
+            local, Section(vpn.Enabled ? "Adaptador privado · Tailscale" : "Adaptador privado configurado con --vpn", 10),
+            vpn, actions]);
+        dialog.Controls.Add(content);
+        dialog.AcceptButton = save;
+        dialog.CancelButton = cancel;
+        if (dialog.ShowDialog(this) != DialogResult.OK) return;
+        var updated = new AccessSelection(((AdapterOption)local.SelectedItem!).Id,
+            ((AdapterOption)vpn.SelectedItem!).Id);
+        if (updated == selection) return;
+        try
+        {
+            updated.Save();
+            selection = updated;
+            SelectionChanged?.Invoke(updated);
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        {
+            MessageBox.Show(this, "No se pudo guardar la configuración de red.",
+                "PC Controller", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+        }
+
+        static ComboBox Choose(string first, string? selected, IEnumerable<AccessNetwork.AddressChoice> addresses)
+        {
+            var result = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 385, Margin = new Padding(0, 0, 0, 8) };
+            var items = new List<AdapterOption> { new(first, null) };
+            items.AddRange(addresses.GroupBy(item => item.Route.AdapterId).Select(group =>
+                new AdapterOption($"{group.First().Name} · {string.Join(", ", group.Select(item => item.Route.Address))}", group.Key)));
+            if (selected is not null && items.All(item => item.Id != selected))
+                items.Add(new AdapterOption("Adaptador guardado · no disponible", selected));
+            result.Items.AddRange(items.Cast<object>().ToArray());
+            result.SelectedIndex = items.FindIndex(item => item.Id == selected);
+            return result;
+        }
+    }
+
+    private void SetPairingVisible(bool visible)
+    {
+        pairingActions.Visible = pairingCode.Visible = pairingHint.Visible = visible;
+        accept.Enabled = reject.Enabled = visible;
+    }
+
+    private static Icon LoadBrandIcon()
+    {
+        using var stream = typeof(ControllerWindow).Assembly.GetManifestResourceStream("PCController.Brand.ico")
+            ?? throw new InvalidOperationException("PC Controller icon resource is missing.");
+        return new Icon(stream);
+    }
+
+    private static Label Caption(string text, int size = 10, string family = "Segoe UI") =>
+        new() { Text = text, Font = new Font(family, size), AutoSize = true, ForeColor = TextColor, Margin = new Padding(0, 0, 0, 7) };
+
+    private static Label Section(string text, int top = 0)
+    {
+        var label = Caption(text, 9, "Consolas");
+        label.ForeColor = Muted;
+        label.Margin = new Padding(0, top, 0, 7);
+        return label;
+    }
+
+    private static Button ActionButton(string text, bool primary = false)
+    {
+        var button = new Button
+        {
+            Text = text, AutoSize = true, FlatStyle = FlatStyle.Flat,
+            BackColor = primary ? Accent : Color.Transparent,
+            ForeColor = primary ? Canvas : TextColor,
+            Padding = new Padding(7, 4, 7, 4),
+            Margin = new Padding(0, 0, 7, 5),
+            UseVisualStyleBackColor = false,
+        };
+        button.FlatAppearance.BorderColor = Line;
+        button.FlatAppearance.BorderSize = primary ? 0 : 1;
+        return button;
+    }
+
+    private static FlowLayoutPanel Stack(Color surface) => new()
+    {
+        Dock = DockStyle.Fill, Padding = new Padding(22), Margin = Padding.Empty,
+        FlowDirection = FlowDirection.TopDown, WrapContents = false, AutoScroll = true,
+        BackColor = surface, ForeColor = TextColor,
+    };
+
+    private static FlowLayoutPanel ButtonRow() => new()
+    {
+        AutoSize = true, FlowDirection = FlowDirection.LeftToRight, WrapContents = false,
+        Margin = Padding.Empty,
+    };
+}
