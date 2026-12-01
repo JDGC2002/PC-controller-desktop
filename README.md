@@ -38,6 +38,8 @@ Activa **Punto de acceso Wi-Fi** en Android. Desde el menú Wi-Fi de Windows, se
 
 Si el PC también está conectado por cable, elige **Configurar conexión → Adaptador local → Wi-Fi** y guarda. Si el celular no descubre el equipo, escribe la **Dirección local** de Windows en **Conectar por IP**. Si Windows bloquea la conexión, marca tu propio punto de acceso como **Red privada** en las propiedades de Wi-Fi y permite PC Controller en redes privadas en el firewall. [Configuración de red de Windows](https://support.microsoft.com/en-gb/windows/experience/connectivity-networking/essential-network-settings-and-tasks-in-windows)
 
+Si la conexión de Windows cambia con la app abierta, PC Controller vuelve a consultar las direcciones en segundo plano. Cuando la nueva red esté lista, revisa **Dirección local** o vuelve a buscar el equipo en el celular si hace falta.
+
 ## Usar el mando desde otra red
 
 En **Configurar conexión** está la guía de Tailscale. Vincula primero el celular en una red local. Conecta Windows y Android a la misma red de Tailscale, selecciona su adaptador en Windows y guarda. Copia la dirección privada en la guía de Android y comprueba la conexión apagando el Wi-Fi del celular. [Instalar Tailscale en Windows](https://tailscale.com/docs/install/windows)

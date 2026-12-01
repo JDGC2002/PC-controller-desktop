@@ -8,9 +8,19 @@ internal sealed record AccessNetwork(int Port, AccessNetwork.SelectedAddress? La
 {
     internal sealed record SelectedAddress(string AdapterId, int Index, IPAddress Address, IPAddress Mask)
     {
-        public bool IsCurrent() => NetworkInterface.GetAllNetworkInterfaces().Any(adapter =>
-            adapter.Id == AdapterId && adapter.OperationalStatus == OperationalStatus.Up &&
-            adapter.GetIPProperties().UnicastAddresses.Any(entry => entry.Address.Equals(Address) && entry.IPv4Mask.Equals(Mask)));
+        public bool IsCurrent()
+        {
+            try
+            {
+                return NetworkInterface.GetAllNetworkInterfaces().Any(adapter =>
+                    adapter.Id == AdapterId && adapter.OperationalStatus == OperationalStatus.Up &&
+                    adapter.GetIPProperties().UnicastAddresses.Any(entry => entry.Address.Equals(Address) && entry.IPv4Mask.Equals(Mask)));
+            }
+            catch (Exception error) when (error is NetworkInformationException or SocketException)
+            {
+                return false;
+            }
+        }
 
         public bool Contains(IPAddress address)
         {
@@ -44,7 +54,7 @@ internal sealed record AccessNetwork(int Port, AccessNetwork.SelectedAddress? La
         return null;
     }
 
-    public static AccessNetwork Parse(string[] args, AccessSelection? selection = null)
+    public static AccessNetwork Parse(string[] args, AccessSelection? selection = null, bool resolveAddresses = true)
     {
         var port = 45873;
         IPAddress? lan = null;
@@ -76,6 +86,8 @@ internal sealed record AccessNetwork(int Port, AccessNetwork.SelectedAddress? La
             }
         }
 
+        var arguments = args.Where(arg => arg != "--tray").ToArray();
+        if (!resolveAddresses) return new AccessNetwork(port, null, null, tray, loopback, arguments);
         var adapters = Addresses();
         var home = adapters.Where(item => item.Lan).ToArray();
         var auto = home.Where(item => item.Default).ToArray();
@@ -85,7 +97,7 @@ internal sealed record AccessNetwork(int Port, AccessNetwork.SelectedAddress? La
         var privateAdapters = adapters.Where(item => item.Vpn);
         var vpnRoute = vpn is not null ? Unique(privateAdapters.Where(item => item.Route.Address.Equals(vpn))) :
             selection?.VpnAdapterId is { } vpnId ? Unique(privateAdapters.Where(item => item.Route.AdapterId == vpnId)) : null;
-        return new AccessNetwork(port, lanRoute, vpnRoute, tray, loopback, args.Where(arg => arg != "--tray").ToArray());
+        return new AccessNetwork(port, lanRoute, vpnRoute, tray, loopback, arguments);
     }
 
     private static SelectedAddress? Unique(IEnumerable<AddressChoice> choices) =>
@@ -93,19 +105,38 @@ internal sealed record AccessNetwork(int Port, AccessNetwork.SelectedAddress? La
 
     internal sealed record AddressChoice(string Name, SelectedAddress Route, bool Lan, bool Vpn, bool Default);
 
-    internal static AddressChoice[] Addresses() => NetworkInterface.GetAllNetworkInterfaces()
-            .Where(adapter => adapter.OperationalStatus == OperationalStatus.Up)
-            .SelectMany(adapter => adapter.GetIPProperties().UnicastAddresses
-                .Where(entry => entry.Address.AddressFamily == AddressFamily.InterNetwork)
-                .Select(entry => new AddressChoice(adapter.Name,
-                    new SelectedAddress(adapter.Id, adapter.GetIPProperties().GetIPv4Properties().Index, entry.Address, entry.IPv4Mask),
-                    IsHome(entry.Address) && adapter.NetworkInterfaceType is (NetworkInterfaceType.Wireless80211 or
-                        NetworkInterfaceType.Ethernet or NetworkInterfaceType.GigabitEthernet or
-                        NetworkInterfaceType.FastEthernetFx or NetworkInterfaceType.FastEthernetT),
-                    IsPrivateVpn(entry.Address),
-                    adapter.GetIPProperties().GatewayAddresses.Any(gateway =>
-                        gateway.Address.AddressFamily == AddressFamily.InterNetwork && !gateway.Address.Equals(IPAddress.Any))
-                ))).Where(item => item.Lan || item.Vpn).ToArray();
+    internal static AddressChoice[] Addresses()
+    {
+        var addresses = new List<AddressChoice>();
+        foreach (var adapter in NetworkInterface.GetAllNetworkInterfaces())
+        {
+            try
+            {
+                if (adapter.OperationalStatus != OperationalStatus.Up || !adapter.Supports(NetworkInterfaceComponent.IPv4)) continue;
+                var properties = adapter.GetIPProperties();
+                if (properties.GetIPv4Properties() is not { } ipv4) continue;
+                var hasGateway = properties.GatewayAddresses.Any(gateway =>
+                    gateway.Address.AddressFamily == AddressFamily.InterNetwork && !gateway.Address.Equals(IPAddress.Any));
+                var localAdapter = adapter.NetworkInterfaceType is NetworkInterfaceType.Wireless80211 or
+                    NetworkInterfaceType.Ethernet or NetworkInterfaceType.GigabitEthernet or
+                    NetworkInterfaceType.FastEthernetFx or NetworkInterfaceType.FastEthernetT;
+                foreach (var entry in properties.UnicastAddresses)
+                {
+                    if (entry.Address.AddressFamily != AddressFamily.InterNetwork) continue;
+                    var lan = localAdapter && IsHome(entry.Address);
+                    var vpn = IsPrivateVpn(entry.Address);
+                    if (!lan && !vpn) continue;
+                    addresses.Add(new AddressChoice(adapter.Name,
+                        new SelectedAddress(adapter.Id, ipv4.Index, entry.Address, entry.IPv4Mask), lan, vpn, hasGateway));
+                }
+            }
+            catch (Exception error) when (error is NetworkInformationException or SocketException)
+            {
+                // Skip an adapter that disappeared during the enumeration.
+            }
+        }
+        return addresses.ToArray();
+    }
 
     private static bool IsHome(IPAddress address) => address.GetAddressBytes() is
         [10, _, _, _] or [172, >= 16 and <= 31, _, _] or [192, 168, _, _];

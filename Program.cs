@@ -1,3 +1,5 @@
+using System.Net.NetworkInformation;
+using System.Net.Sockets;
 using System.Security;
 
 internal static class Program
@@ -9,7 +11,7 @@ internal static class Program
         var args = Environment.GetCommandLineArgs()[1..];
         var selection = AccessSelection.Load();
         AccessNetwork network;
-        try { network = AccessNetwork.Parse(args, selection); }
+        try { network = AccessNetwork.Parse(args, selection, resolveAddresses: false); }
         catch (ArgumentException error)
         {
             MessageBox.Show(error.Message, "PC Controller", MessageBoxButtons.OK, MessageBoxIcon.Error);
@@ -25,20 +27,60 @@ internal static class Program
         using var window = new ControllerWindow(store, network, selection);
         using var desktop = new ApplicationContext(window);
         using var host = new NetworkHost(store, window);
+        using var shutdown = new CancellationTokenSource();
+        using var refresh = new SemaphoreSlim(0, 1);
+        AccessSelection? displayed = null;
         window.MonitorRemoteActivity(() => host.HasActiveController);
-        using var refresh = new System.Windows.Forms.Timer { Interval = 3000 };
-        void RefreshNetwork() => host.Update(AccessNetwork.Parse(args, selection));
         window.SelectionChanged += updated =>
         {
-            selection = updated;
-            host.Update(AccessNetwork.Parse(args, selection), refreshStatus: true);
+            Volatile.Write(ref selection, updated);
+            if (refresh.CurrentCount == 0) refresh.Release();
         };
-        refresh.Tick += (_, _) => RefreshNetwork();
-        RefreshNetwork();
-        refresh.Start();
+        var networkTask = Task.Run(async () =>
+        {
+            try
+            {
+                while (!shutdown.IsCancellationRequested)
+                {
+                    var requested = Volatile.Read(ref selection);
+                    try
+                    {
+                        var next = AccessNetwork.Parse(args, requested);
+                        var status = host.Update(next, requested != Volatile.Read(ref displayed), shutdown.Token);
+                        if (status is not null && !shutdown.IsCancellationRequested)
+                        {
+                            window.BeginInvoke(() =>
+                            {
+                                if (!window.IsDisposed && requested == Volatile.Read(ref selection))
+                                {
+                                    window.UpdateNetwork(status.Network, status.Listening, status.Discovered);
+                                    Volatile.Write(ref displayed, requested);
+                                }
+                            });
+                        }
+                    }
+                    catch (Exception error) when (error is NetworkInformationException or SocketException)
+                    {
+                        // Windows can remove an adapter while its addresses are being queried.
+                        System.Diagnostics.Trace.TraceWarning("PC Controller network refresh: {0}", error.Message);
+                    }
+                    catch (InvalidOperationException) when (window.IsDisposed || window.Disposing)
+                    {
+                        return;
+                    }
+                    await refresh.WaitAsync(TimeSpan.FromSeconds(3), shutdown.Token);
+                }
+            }
+            catch (OperationCanceledException) when (shutdown.IsCancellationRequested) { }
+        });
         if (!network.StartInTray) window.Show();
         // Application.Run(Form) would show the window even when Windows starts it at sign-in.
-        Application.Run(desktop);
+        try { Application.Run(desktop); }
+        finally
+        {
+            shutdown.Cancel();
+            networkTask.GetAwaiter().GetResult();
+        }
     }
 }
 
@@ -58,7 +100,7 @@ internal sealed partial class ControllerWindow : Form
     };
     private readonly Button accept = ActionButton("Aceptar vínculo", primary: true);
     private readonly Button reject = ActionButton("Rechazar");
-    private readonly Label discoveryStatus = Caption("Disponible en la red local");
+    private readonly Label discoveryStatus = Caption("Buscando red local…");
     private TaskCompletionSource<bool>? pending;
     private readonly System.Windows.Forms.Timer pairingExpiry = new() { Interval = 60_000 };
     private readonly NotifyIcon tray;
