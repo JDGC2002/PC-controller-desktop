@@ -11,7 +11,7 @@ internal sealed partial class ControllerWindow
     private readonly Label lanAddress = Caption("", 10, "Consolas");
     private readonly Label vpnAddress = Caption("", 10, "Consolas");
     private readonly Button copyLan = ActionButton("Copiar dirección");
-    private readonly Button copyVpn = ActionButton("Copiar dirección");
+    private readonly Button copyVpn = ActionButton("Copiar dirección privada");
 
     private void BuildInterface(AccessNetwork network)
     {
@@ -55,7 +55,7 @@ internal sealed partial class ControllerWindow
         sidebar.Controls.AddRange([vpnAddress, copyVpn]);
         WireCopy(lanAddress, copyLan);
         WireCopy(vpnAddress, copyVpn);
-        var configure = ActionButton("Configurar red");
+        var configure = ActionButton("Configurar red privada", primary: true);
         configure.Click += (_, _) => ConfigureNetwork(network.LaunchArguments);
         sidebar.Controls.Add(configure);
         updateButton.Visible = false;
@@ -154,7 +154,8 @@ internal sealed partial class ControllerWindow
             selection.VpnAdapterId is not null || network.LaunchArguments.Contains("--vpn") ? "Esperando adaptador" : "Desactivada";
         copyLan.Enabled = listening && (network.Lan is not null || network.Loopback);
         copyVpn.Enabled = listening && network.Vpn is not null;
-        copyLan.Text = copyVpn.Text = "Copiar dirección";
+        copyLan.Text = "Copiar dirección";
+        copyVpn.Text = "Copiar dirección privada";
         discoveryStatus.Text = discovered ? "Disponible en la red local" :
             listening ? "Conexión por dirección IP" : network.Lan is null && network.Vpn is null && !network.Loopback ?
             "Selecciona una red local" : $"Esperando el puerto {network.Port}";
@@ -169,14 +170,14 @@ internal sealed partial class ControllerWindow
     {
         using var dialog = new Form
         {
-            Text = "Red de PC Controller",
+            Text = "Configurar red privada",
             StartPosition = FormStartPosition.CenterParent,
             FormBorderStyle = FormBorderStyle.FixedDialog,
             MaximizeBox = false,
             MinimizeBox = false,
             ShowInTaskbar = false,
             AutoScaleMode = AutoScaleMode.Dpi,
-            ClientSize = new Size(444, 248),
+            ClientSize = new Size(520, 475),
             BackColor = Canvas,
             ForeColor = TextColor,
             Font = Font,
@@ -185,6 +186,8 @@ internal sealed partial class ControllerWindow
         var addresses = AccessNetwork.Addresses();
         var local = Choose("Automática", selection.LanAdapterId, addresses.Where(item => item.Lan));
         var vpn = Choose("Desactivada", selection.VpnAdapterId, addresses.Where(item => item.Vpn));
+        vpn.AccessibleName = "Adaptador de red privada";
+        local.AccessibleName = "Adaptador local";
         local.Enabled = !arguments.Contains("--lan");
         vpn.Enabled = !arguments.Contains("--vpn");
         var cancel = ActionButton("Cancelar");
@@ -193,9 +196,20 @@ internal sealed partial class ControllerWindow
         save.DialogResult = DialogResult.OK;
         var actions = ButtonRow();
         actions.Controls.AddRange([cancel, save]);
-        content.Controls.AddRange([Caption(local.Enabled ? "Adaptador local" : "Adaptador local configurado con --lan"),
-            local, Section(vpn.Enabled ? "Adaptador privado · Tailscale" : "Adaptador privado configurado con --vpn", 10),
-            vpn, actions]);
+        content.Controls.AddRange([
+            Caption("Usa el mando desde fuera de casa", 15),
+            Step("1. Instala y conecta Tailscale en este PC y en Android con la misma cuenta. Primero vincula el celular desde el Wi-Fi de casa."),
+            Step("2. Elige el adaptador de Tailscale abajo. Guarda y copia la dirección privada que aparece en PC Controller."),
+            Step("3. En Android abre Configurar red privada, pega esa dirección y verifica. Prueba con datos móviles y comprueba que el mando indique «Red privada»."),
+            Section(vpn.Enabled ? "ADAPTADOR PRIVADO · TAILSCALE" : "ADAPTADOR PRIVADO CONFIGURADO CON --VPN", 10),
+            vpn,
+        ]);
+        if (!addresses.Any(item => item.Vpn))
+            content.Controls.Add(Step("Tailscale aún no aparece. Conéctalo y vuelve a abrir esta ventana."));
+        content.Controls.AddRange([
+            Section(local.Enabled ? "ADAPTADOR LOCAL" : "ADAPTADOR LOCAL CONFIGURADO CON --LAN", 8),
+            local, actions,
+        ]);
         dialog.Controls.Add(content);
         dialog.AcceptButton = save;
         dialog.CancelButton = cancel;
@@ -226,6 +240,14 @@ internal sealed partial class ControllerWindow
             result.Items.AddRange(items.Cast<object>().ToArray());
             result.SelectedIndex = items.FindIndex(item => item.Id == selected);
             return result;
+        }
+
+        static Label Step(string text)
+        {
+            var label = Caption(text);
+            label.MaximumSize = new Size(455, 0);
+            label.ForeColor = Muted;
+            return label;
         }
     }
 
