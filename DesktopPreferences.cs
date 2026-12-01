@@ -58,5 +58,17 @@ internal sealed class DesktopPreferences
         key.SetValue(AppName, string.Join(" ", [$"\"{executable}\"", .. arguments, "--tray"]));
     }
 
+    public static void MigrateStartAtSignIn()
+    {
+        var executable = Environment.ProcessPath;
+        if (executable is null || !File.Exists(Path.Combine(AppContext.BaseDirectory, "PCController.installed"))) return;
+        using var key = Registry.CurrentUser.OpenSubKey(RunKey, writable: true);
+        if (key?.GetValue(AppName) is not string previous || !previous.StartsWith('"')) return;
+        var end = previous.IndexOf('"', 1);
+        if (end < 0 || !Path.GetFileName(previous[1..end]).Equals("PCController.exe", StringComparison.OrdinalIgnoreCase)
+            || previous[1..end].Equals(executable, StringComparison.OrdinalIgnoreCase)) return;
+        key.SetValue(AppName, $"\"{executable}\"{previous[(end + 1)..]}");
+    }
+
     private sealed record PowerPreference(bool Remember, bool Enabled);
 }

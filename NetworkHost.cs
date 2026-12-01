@@ -11,6 +11,7 @@ internal sealed class NetworkHost(PairingStore store, ControllerWindow window) :
     private MulticastService? multicast;
     private ServiceDiscovery? discovery;
     private bool discovered;
+    public bool HasActiveController => server?.HasActiveController == true;
 
     public void Update(AccessNetwork network, bool refreshStatus = false)
     {

@@ -18,10 +18,14 @@ internal static class Program
         using var mutex = new Mutex(true, $@"Local\PCController.Desktop.{network.Port}", out var first);
         if (!first) return;
 
+        try { DesktopPreferences.MigrateStartAtSignIn(); }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or SecurityException) { }
+
         var store = new PairingStore();
         using var window = new ControllerWindow(store, network, selection);
         using var desktop = new ApplicationContext(window);
         using var host = new NetworkHost(store, window);
+        window.MonitorRemoteActivity(() => host.HasActiveController);
         using var refresh = new System.Windows.Forms.Timer { Interval = 3000 };
         void RefreshNetwork() => host.Update(AccessNetwork.Parse(args, selection));
         window.SelectionChanged += updated =>
@@ -72,6 +76,7 @@ internal sealed partial class ControllerWindow : Form
     {
         this.store = store;
         this.selection = selection;
+        restartArguments = network.LaunchArguments;
         Text = "PC Controller";
         Icon = BrandIcon;
         BuildInterface(network);
@@ -95,7 +100,6 @@ internal sealed partial class ControllerWindow : Form
         menu.Items.Add("Salir", null, (_, _) => { exiting = true; Close(); });
         tray = new NotifyIcon { Icon = BrandIcon, Text = "PC Controller", Visible = true, ContextMenuStrip = menu };
         tray.DoubleClick += (_, _) => Reveal();
-        tray.BalloonTipClicked += (_, _) => { Reveal(); ShowUpdate(); };
         FormClosing += (_, args) =>
         {
             if (!exiting && args.CloseReason == CloseReason.UserClosing) { args.Cancel = true; Hide(); }
@@ -103,12 +107,16 @@ internal sealed partial class ControllerWindow : Form
         FormClosed += (_, _) =>
         {
             updateTimer.Dispose();
+            deferredUpdate.Dispose();
+            updateLifetime.Cancel();
+            updateLifetime.Dispose();
             CompletePending(false);
             pairingExpiry.Dispose();
             tray.Dispose();
         };
         _ = Handle;
         updateTimer.Tick += async (_, _) => await CheckForUpdatesAsync();
+        deferredUpdate.Tick += async (_, _) => await ApplyAvailableUpdateAsync();
         BeginInvoke((Action)(() => _ = CheckForUpdatesAsync()));
         updateTimer.Start();
     }

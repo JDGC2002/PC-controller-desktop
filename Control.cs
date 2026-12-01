@@ -153,6 +153,7 @@ internal sealed partial class ControllerServer(PairingStore store, ControllerWin
             }
             store.Changed += CheckRevocation;
             CheckRevocation();
+            store.RecordConnection(hash, ReadInstallationId(data));
             var wake = route == "lan" ? WakeTarget.ForAddress(context.Connection.LocalIpAddress) : null;
             var powerEnabled = window.PowerEnabled;
             await SendAsync(ws, new { type = "ready", wake, route, capabilities = new { power = true, privateRoutes = true, preview = true, monitor = true }, powerEnabled }, cancellation);
