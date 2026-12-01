@@ -265,7 +265,7 @@ internal sealed partial class ControllerWindow : Form
                 var active = Volatile.Read(ref sharingCount) > 0;
                 stopSharing.Enabled = active;
                 tray.Text = active ? "PC Controller · pantalla compartida" : "PC Controller";
-                sharingStatus.Text = active ? "Compartiendo el monitor principal" : "Vista de pantalla inactiva";
+                sharingStatus.Text = active ? "Compartiendo un monitor" : "Vista de pantalla inactiva";
                 sharingStatus.ForeColor = active ? Accent : Muted;
             });
         }

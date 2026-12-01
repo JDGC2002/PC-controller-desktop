@@ -10,6 +10,10 @@ Si tienes el portable abierto, sal de PC Controller desde la bandeja y ejecuta `
 
 La app instalada consulta las actualizaciones al abrirse y periódicamente. Cuando hay una versión posterior con instalador disponible, descarga el paquete, verifica su tamaño y SHA-256 y reinicia la app después de instalarlo. Si hay un mando conectado o una solicitud de vinculación pendiente, espera para aplicarlo. Las versiones anteriores que abren el navegador sirven para hacer la transición inicial.
 
+## Portapapeles de imágenes
+
+Con la v0.8.0 en Windows y Android, copia una imagen y abre **Portapapeles** en el mando. Toca **Enviar imagen al PC** o **Copiar imagen del PC**, según el origen, y pégala en una app compatible. Windows debe estar desbloqueado. Las imágenes se transfieren como PNG mediante la conexión cifrada con el mando vinculado, hasta 16 MB y 12 megapíxeles.
+
 ## Generar el instalador
 
 Con el SDK de .NET 10 e Inno Setup 6, ejecuta desde este repo:
@@ -58,8 +62,8 @@ WinForms presenta la interfaz y Kestrel recibe WebSockets sobre TLS. La identida
 
 ## Vista del monitor en Android
 
-Selecciona un celular vinculado y marca **Permitir ver el monitor principal**. El permiso se guarda por celular y empieza desactivado para los vínculos existentes y nuevos. Android puede abrir la vista mientras tenga una sesión de mando autenticada. Durante la captura se indica el estado en la ventana y en el icono de la bandeja. **Detener vista de pantalla** en la bandeja interrumpe esa vista. Desmarcar el permiso o quitar el acceso al celular retira su autorización.
+Selecciona un celular vinculado y marca **Permitir ver el monitor principal**. Para que pueda cambiar de pantalla desde el mando, marca también **Permitir también otros monitores**. Los vínculos anteriores requieren ese segundo permiso para acceder a otros monitores. PC Controller indica cuándo hay una vista activa en la ventana y en la bandeja. Puedes detenerla desde la bandeja o retirar el permiso al celular.
 
-El modo monitor captura la consola física con GDI y envía las imágenes JPEG por un WebSocket TLS separado. En LAN puede capturar hasta 20 imágenes por segundo y 1280 píxeles en el lado largo. Por red privada los límites iniciales son 15 imágenes por segundo y 1024 píxeles. La cadencia efectiva depende de la captura, la red y la decodificación en Android. Cada captura espera a que el teléfono termine de decodificar la anterior. En una conexión lenta se reduce la resolución para evitar acumular imágenes.
+El modo monitor captura la consola física con GDI y envía imágenes JPEG por un WebSocket TLS separado. En LAN puede capturar hasta 20 imágenes por segundo y 1600 píxeles en el lado largo. Por red privada los límites iniciales son 15 imágenes por segundo y 1280 píxeles. La captura conserva la proporción del monitor y se ajusta al tamaño disponible en el teléfono y al tiempo que tarda en recibir y decodificar cada imagen. Cada envío espera la confirmación del último cuadro.
 
-El enlace para capturar usa un ticket de un solo uso ligado al canal de control. Los toques directos requieren una vista activa y se limitan al monitor principal. La captura se detiene al bloquear Windows, cambiar de escritorio o retirar el permiso. Los clientes anteriores pueden seguir usando la vista de baja frecuencia.
+El enlace para capturar usa un ticket de un solo uso ligado al canal de control. Los toques se convierten en coordenadas del monitor que se está viendo. La captura se detiene al bloquear Windows, cambiar de escritorio, retirar el permiso o desconectar el monitor en uso. Los clientes anteriores conservan su vista del monitor principal.
