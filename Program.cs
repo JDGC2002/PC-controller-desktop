@@ -89,12 +89,13 @@ internal sealed partial class ControllerWindow : Form
         menu.Items.Add(stopSharing);
         menu.Items.Add("Buscar actualizaciones", null, async (_, _) =>
         {
-            Reveal();
+            Reveal(checkUpdate: false);
             await CheckForUpdatesAsync(manual: true);
         });
         menu.Items.Add("Salir", null, (_, _) => { exiting = true; Close(); });
         tray = new NotifyIcon { Icon = BrandIcon, Text = "PC Controller", Visible = true, ContextMenuStrip = menu };
         tray.DoubleClick += (_, _) => Reveal();
+        tray.BalloonTipClicked += (_, _) => { Reveal(); ShowUpdate(); };
         FormClosing += (_, args) =>
         {
             if (!exiting && args.CloseReason == CloseReason.UserClosing) { args.Cancel = true; Hide(); }
@@ -108,7 +109,7 @@ internal sealed partial class ControllerWindow : Form
         };
         _ = Handle;
         updateTimer.Tick += async (_, _) => await CheckForUpdatesAsync();
-        Shown += async (_, _) => await CheckForUpdatesAsync();
+        BeginInvoke((Action)(() => _ = CheckForUpdatesAsync()));
         updateTimer.Start();
     }
 
@@ -181,7 +182,13 @@ internal sealed partial class ControllerWindow : Form
         current?.TrySetResult(approved);
     }
 
-    private void Reveal() { Show(); WindowState = FormWindowState.Normal; Activate(); }
+    private void Reveal(bool checkUpdate = true)
+    {
+        Show();
+        WindowState = FormWindowState.Normal;
+        Activate();
+        if (checkUpdate) _ = CheckForUpdatesAsync();
+    }
     private void RefreshDevices()
     {
         var selected = (devices.SelectedItem as PairedDevice)?.TokenHash;

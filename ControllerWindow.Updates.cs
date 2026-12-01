@@ -1,6 +1,7 @@
 using System.ComponentModel;
 using System.Diagnostics;
 using System.Net;
+using System.Net.Http.Headers;
 using System.Text.Json;
 
 internal sealed partial class ControllerWindow
@@ -12,12 +13,11 @@ internal sealed partial class ControllerWindow
         Timeout = TimeSpan.FromSeconds(8),
         MaxResponseContentBufferSize = 16 * 1024,
     };
-    private static readonly string UpdateCachePath = Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "PCController", "updates.json");
-
     private readonly Button updateButton = ActionButton("Actualizar");
     private readonly System.Windows.Forms.Timer updateTimer = new() { Interval = 30 * 60 * 1000 };
-    private UpdateCache updateCache = ReadUpdateCache();
+    private string? availableVersion;
+    private string? availableNotes;
+    private string? notifiedVersion;
     private bool checkingUpdates;
 
     private async Task CheckForUpdatesAsync(bool manual = false)
@@ -26,25 +26,33 @@ internal sealed partial class ControllerWindow
         checkingUpdates = true;
         try
         {
-            var now = DateTimeOffset.UtcNow;
-            if (manual || now < updateCache.CheckedAt || now - updateCache.CheckedAt >= TimeSpan.FromDays(1))
-            {
-                using var response = await UpdateClient.GetAsync(new Uri(UpdateOrigin, "/updates.json"));
-                if (IsDisposed) return;
-                if (response.StatusCode != HttpStatusCode.OK) throw new HttpRequestException();
-                using var document = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
-                var root = document.RootElement;
-                if (root.GetProperty("schema").GetInt32() != 1) throw new JsonException();
-                var release = root.GetProperty("windows");
-                var version = release.GetProperty("version").GetString();
-                if (!TryGetDownload(version, out _)) throw new JsonException();
-                updateCache = new(now, version, release.GetProperty("notes").GetString());
-                SaveUpdateCache();
-            }
+            using var request = new HttpRequestMessage(HttpMethod.Get, new Uri(UpdateOrigin, "/updates.json"));
+            request.Headers.CacheControl = new CacheControlHeaderValue { NoCache = true };
+            using var response = await UpdateClient.SendAsync(request);
+            if (IsDisposed) return;
+            if (response.StatusCode != HttpStatusCode.OK) throw new HttpRequestException();
+            using var document = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+            if (IsDisposed) return;
+            var root = document.RootElement;
+            if (root.GetProperty("schema").GetInt32() != 1) throw new JsonException();
+            var release = root.GetProperty("windows");
+            var version = release.GetProperty("version").GetString();
+            if (!TryGetDownload(version, out _)) throw new JsonException();
+            availableNotes = release.GetProperty("notes").GetString();
+            availableVersion = version;
 
             var available = HasUpdate();
             updateButton.Visible = available;
-            if (available) updateButton.Text = $"Actualizar a {updateCache.Version}";
+            if (available)
+            {
+                updateButton.Text = $"Actualizar a {availableVersion}";
+                if (!Visible && notifiedVersion != availableVersion)
+                {
+                    notifiedVersion = availableVersion;
+                    tray.ShowBalloonTip(5000, "Actualización de PC Controller",
+                        $"Ya puedes descargar la versión {availableVersion}.", ToolTipIcon.Info);
+                }
+            }
             if (manual)
             {
                 if (available) ShowUpdate();
@@ -59,14 +67,13 @@ internal sealed partial class ControllerWindow
         finally { checkingUpdates = false; }
     }
 
-    private bool HasUpdate() => TryGetDownload(updateCache.Version, out _) &&
-        Version.Parse(updateCache.Version! + ".0") > InstalledVersion;
+    private bool HasUpdate() => TryGetDownload(availableVersion, out _) &&
+        Version.Parse(availableVersion! + ".0") > InstalledVersion;
 
     private void ShowUpdate()
     {
-        if (!HasUpdate() || !TryGetDownload(updateCache.Version, out var download)) return;
-        var notes = updateCache.Notes;
-        var message = $"Está disponible PC Controller {updateCache.Version}.\n\n{notes}\n\n¿Descargar el nuevo ejecutable?";
+        if (!HasUpdate() || !TryGetDownload(availableVersion, out var download)) return;
+        var message = $"Está disponible PC Controller {availableVersion}.\n\n{availableNotes}\n\n¿Descargar el nuevo ejecutable?";
         if (MessageBox.Show(this, message, Text, MessageBoxButtons.YesNo, MessageBoxIcon.Information,
                 MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
         try { Process.Start(new ProcessStartInfo(download!.AbsoluteUri) { UseShellExecute = true }); }
@@ -82,21 +89,4 @@ internal sealed partial class ControllerWindow
         return true;
     }
 
-    private static UpdateCache ReadUpdateCache()
-    {
-        try { return JsonSerializer.Deserialize<UpdateCache>(File.ReadAllText(UpdateCachePath)) ?? new(); }
-        catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException) { return new(); }
-    }
-
-    private void SaveUpdateCache()
-    {
-        try
-        {
-            Directory.CreateDirectory(Path.GetDirectoryName(UpdateCachePath)!);
-            File.WriteAllText(UpdateCachePath, JsonSerializer.Serialize(updateCache));
-        }
-        catch (Exception error) when (error is IOException or UnauthorizedAccessException) { }
-    }
-
-    private sealed record UpdateCache(DateTimeOffset CheckedAt = default, string? Version = null, string? Notes = null);
 }

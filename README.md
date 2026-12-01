@@ -14,6 +14,12 @@ dotnet publish PCController.csproj -c Release -r win-x64 --self-contained true -
 
 El agente escucha en el puerto TCP 45873 y anuncia `_pccontroller._tcp` mediante mDNS. Si Windows pide acceso de red, selecciona tu red privada. El icono de la bandeja permite reabrir o salir de la app. Para probar en un puerto diferente, ejecuta `PCController.exe --port 45876` y usa la dirección manual en Android.
 
+## Usar el mando desde otra red
+
+En **Configurar red privada** está la guía de Tailscale. Vincula primero el celular desde casa. Conecta Windows y Android a la misma red de Tailscale, selecciona su adaptador en Windows y guarda. Copia la dirección privada en la guía de Android y comprueba la conexión apagando el Wi-Fi del celular. [Instalar Tailscale en Windows](https://tailscale.com/docs/install/windows)
+
+Windows consulta la versión disponible al iniciar PC Controller, incluso si arranca en la bandeja, y al volver a abrir su ventana. Si hay una versión nueva, la app muestra un botón para descargarla.
+
 ## Funciones de la primera versión
 
 - Touchpad, clics, arrastre, desplazamiento, teclado y teclas multimedia.
