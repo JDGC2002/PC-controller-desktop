@@ -12,6 +12,11 @@ try
     await TestDownloadsAsync(directory);
     await TestNetworkChangesAsync(directory);
     TestMonitorGeometry();
+    var desktop = new Rectangle(-5120, -120, 5120, 1440);
+    var crop = ScreenPreview.RegionBounds(desktop, Rectangle.FromLTRB(32768, 0, 65535, 65535));
+    Require(crop == new Rectangle(-2560, -120, 2560, 1440), "The ultrawide crop must retain the secondary monitor origin.");
+    Require(ScreenPreview.RegionBounds(desktop, new Rectangle(0, 0, 65535, 65535)) == desktop,
+        "The full region must cover every pixel of the display.");
     TestClipboardImages();
     Console.WriteLine("Vinculación, catálogo, integridad del instalador, red, monitores y portapapeles verificados.");
 }

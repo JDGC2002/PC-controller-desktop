@@ -37,10 +37,10 @@ internal sealed class ScreenPreview : IDisposable
         finally { CloseDesktop(desktop); }
     }
 
-    public byte[]? Capture(Display display, Size viewport, int limit, int maxBytes, long quality)
+    public byte[]? Capture(Display display, Size viewport, int limit, int maxBytes, long quality, Rectangle? region = null)
     {
         if (!IsInteractive() || !IsCurrent(display)) return null;
-        var bounds = display.Bounds;
+        var bounds = region ?? display.Bounds;
         try
         {
             for (var attempt = 0; attempt < 3; attempt++)
@@ -120,6 +120,16 @@ internal sealed class ScreenPreview : IDisposable
     internal static Point PointerPosition(Rectangle bounds, int x, int y) => new(
         bounds.Left + (int)((long)x * (bounds.Width - 1) / 65535),
         bounds.Top + (int)((long)y * (bounds.Height - 1) / 65535));
+
+    internal static Rectangle RegionBounds(Rectangle bounds, Rectangle region)
+    {
+        int Edge(int value, int length) => (int)((long)value * length / 65535);
+        var left = Math.Min(bounds.Width - 1, Edge(region.Left, bounds.Width));
+        var top = Math.Min(bounds.Height - 1, Edge(region.Top, bounds.Height));
+        return Rectangle.FromLTRB(bounds.Left + left, bounds.Top + top,
+            bounds.Left + Math.Max(left + 1, Edge(region.Right, bounds.Width)),
+            bounds.Top + Math.Max(top + 1, Edge(region.Bottom, bounds.Height)));
+    }
 
     public void Dispose()
     {
