@@ -10,6 +10,19 @@ if (args is ["--display-guardian"])
     DisplayRestoration.Guard();
     return;
 }
+if (args is ["--exercise-display-owner", var testSource])
+{
+    var original = DisplayConfiguration.Current() ?? throw new InvalidOperationException("Displays unavailable.");
+    var index = original.FindSource(testSource);
+    var proposal = index < 0 ? null : original.Propose(index, 16.0 / 9);
+    using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(12));
+    var trial = proposal is null ? null : await DisplayRestoration.StartAsync(Guid.NewGuid().ToString("N"),
+        original, proposal, deadline.Token);
+    if (trial is null) Environment.Exit(1);
+    trial!.Confirm();
+    // Exit the isolated owner without disposing the trial or signalling a stop.
+    Environment.Exit(0);
+}
 
 var directory = Directory.CreateTempSubdirectory("pc-controller-tests-").FullName;
 try
@@ -74,6 +87,25 @@ static async Task TestDisplayRestorationAsync()
         Console.WriteLine($"{(silent ? "Pérdida de pulso" : "Salida explícita")}: restaurado en {timer.Elapsed.TotalSeconds:0.0} s");
         await Task.Delay(500);
     }
+    var executable = Environment.ProcessPath ?? throw new InvalidOperationException("Test entry unavailable.");
+    var command = new System.Diagnostics.ProcessStartInfo(executable) { UseShellExecute = false, CreateNoWindow = true };
+    if (Path.GetFileNameWithoutExtension(executable).Equals("dotnet", StringComparison.OrdinalIgnoreCase))
+        command.ArgumentList.Add(Path.GetFullPath(Environment.GetCommandLineArgs()[0]));
+    command.ArgumentList.Add("--exercise-display-owner");
+    command.ArgumentList.Add(original.Sources[index]);
+    using var owner = System.Diagnostics.Process.Start(command) ?? throw new InvalidOperationException("Test owner unavailable.");
+    using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+    await owner.WaitForExitAsync(limit.Token);
+    Require(owner.ExitCode == 0, "The isolated owner must apply the temporary resolution before terminating.");
+    var recovery = System.Diagnostics.Stopwatch.StartNew();
+    while (recovery.Elapsed < TimeSpan.FromSeconds(10))
+    {
+        if (DisplayConfiguration.Current() is { } current && original.Matches(current)) break;
+        await Task.Delay(100, limit.Token);
+    }
+    Require(DisplayConfiguration.Current() is { } recovered && original.Matches(recovered),
+        "The independent supervisor must recover the initial mode after the owner terminates.");
+    Console.WriteLine($"Fin inesperado del proceso: restaurado en {recovery.Elapsed.TotalSeconds:0.0} s");
 }
 
 static void TestClipboardImages()
