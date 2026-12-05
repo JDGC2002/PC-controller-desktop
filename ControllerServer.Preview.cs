@@ -8,7 +8,7 @@ internal sealed partial class ControllerServer
 {
     private sealed record PreviewGrant(PreviewTicket Ticket, string Device, IPAddress? Local, IPAddress? Remote, string Route,
         long Epoch, CancellationToken Control, bool Monitor, int RequestId, ScreenPreview.Display Display, bool Enhanced,
-        bool Regional, bool Adaptable, bool AllowsOtherScreens)
+        bool Regional, bool Adaptable, bool AllowsOtherScreens, MonitorDisplaySession DisplaySession)
     {
         public object Gate { get; } = new();
         public CancellationTokenSource? Stream { get; set; }
@@ -16,9 +16,8 @@ internal sealed partial class ControllerServer
         public Size Viewport { get; set; }
         public Rectangle Region { get; set; } = new(0, 0, 65535, 65535);
         public int RegionRevision { get; set; }
-        public DisplayRestoration? Adaptation { get; set; }
         public DisplayOffer? Offer { get; set; }
-        public long AdaptationUntil;
+        public ScreenPreview.Display? LastDisplay;
         public long NextThumbnail { get; set; }
         public PreviewTicket? AudioTicket { get; set; }
         public bool AudioPlaying { get; set; }
@@ -28,8 +27,6 @@ internal sealed partial class ControllerServer
             lock (Gate)
             {
                 ReleasePointer();
-                Adaptation?.Dispose();
-                Adaptation = null;
                 Offer = null;
                 Stream?.Cancel();
                 Stream = null;
@@ -45,6 +42,7 @@ internal sealed partial class ControllerServer
     }
 
     private PreviewGrant? preview;
+    private MonitorDisplaySession? displaySession;
 
     private async Task StartPreviewAsync(WebSocket ws, HttpContext context, string route, string hash,
         JsonElement payload, CancellationToken cancellation)
@@ -75,9 +73,21 @@ internal sealed partial class ControllerServer
         }
         var regional = enhanced && payload.TryGetProperty("regional", out var regionFlag) && regionFlag.ValueKind == JsonValueKind.True;
         var adaptable = regional && payload.TryGetProperty("adaptable", out var adaptFlag) && adaptFlag.ValueKind == JsonValueKind.True;
+        string? scope = null;
+        if (adaptable && payload.TryGetProperty("monitorSession", out var scopeField) &&
+            scopeField.ValueKind == JsonValueKind.String &&
+            Guid.TryParseExact(scopeField.GetString(), "N", out var scopeId))
+            scope = scopeId.ToString("N");
+        var session = Volatile.Read(ref displaySession);
+        if (session is null || scope is null || session.Scope != scope ||
+            session.Device != hash || session.Epoch != window.PreviewEpoch || session.AllowsOtherScreens != allowsOtherScreens)
+        {
+            session = new MonitorDisplaySession(scope, hash, window.PreviewEpoch, allowsOtherScreens);
+            Interlocked.Exchange(ref displaySession, session)?.Restore();
+        }
         var grant = new PreviewGrant(new PreviewTicket(), hash, context.Connection.LocalIpAddress, context.Connection.RemoteIpAddress,
             route, window.PreviewEpoch, cancellation, monitor, requestId, display, enhanced, regional, adaptable,
-            allowsOtherScreens)
+            allowsOtherScreens, session)
         {
             Viewport = enhanced ? ReadViewport(payload) : Size.Empty,
         };
@@ -97,6 +107,12 @@ internal sealed partial class ControllerServer
             } : null;
             await SendAsync(ws, new { type = "preview.ticket", id = requestId, ticket = grant.Ticket.Value,
                 display = display.Id, monitors, cursor, otherDisplaysBlocked = available.Length > displays.Length }, cancellation);
+            if (scope is not null)
+            {
+                var operation = session.ActiveOperation;
+                await SendAsync(ws, new { type = "display.adapt", id = requestId,
+                    status = operation is null ? "normal" : "kept", operation }, cancellation);
+            }
         }
         else await SendAsync(ws, new { type = "preview.ticket", id = requestId, ticket = grant.Ticket.Value }, cancellation);
     }
@@ -158,11 +174,6 @@ internal sealed partial class ControllerServer
                 lock (grant.Gate)
                 {
                     (viewport, region, revision) = (grant.Viewport, grant.Region, grant.RegionRevision);
-                    if (grant.Adaptation is { Running: false })
-                    {
-                        grant.Adaptation.Dispose();
-                        grant.Adaptation = null;
-                    }
                 }
                 var display = CurrentPreviewDisplay(grant);
                 if (display is null) break;
@@ -170,7 +181,7 @@ internal sealed partial class ControllerServer
                     ? capture.Capture(display, viewport, resolutions[quality], 384 * 1024, 65 - 5 * quality,
                         grant.Regional ? ScreenPreview.RegionBounds(display.Bounds, region) : null)
                     : capture.Capture(grant.Display, Size.Empty, 640, 128 * 1024, 55);
-                if (frame is null && Environment.TickCount64 < Interlocked.Read(ref grant.AdaptationUntil))
+                if (frame is null && grant.DisplaySession.IsTransitioning)
                 {
                     await Task.Delay(100, lifetime.Token);
                     continue;
@@ -205,7 +216,7 @@ internal sealed partial class ControllerServer
                         var receipt = await socket.ReceiveAsync(ack.AsMemory(), transfer.Token);
                         if (receipt is not { MessageType: WebSocketMessageType.Binary, Count: 1, EndOfMessage: true } ||
                             ack[0] != 0) break;
-                        lock (grant.Gate) grant.Adaptation?.Renew();
+                        if (Matches(grant, context)) grant.DisplaySession.Renew();
                         latest = frame;
                         lastRevision = revision;
                         lastBounds = display.Bounds;
@@ -229,14 +240,20 @@ internal sealed partial class ControllerServer
         {
             if (sharing)
             {
-                Interlocked.CompareExchange(ref preview, null, grant);
+                var wasCurrent = ReferenceEquals(Interlocked.CompareExchange(ref preview, null, grant), grant);
                 grant.Stop();
+                if (wasCurrent && (grant.DisplaySession.Scope is null || !CanContinueSharing(grant)))
+                    grant.DisplaySession.Restore();
                 window.UpdateSharing(-1);
             }
         }
     }
 
-    private void StopPreview() => Interlocked.Exchange(ref preview, null)?.Stop();
+    private void StopPreview()
+    {
+        Interlocked.Exchange(ref preview, null)?.Stop();
+        Interlocked.Exchange(ref displaySession, null)?.Restore();
+    }
 
     private async Task SendMonitorThumbnailAsync(WebSocket socket, HttpContext context, JsonElement payload,
         CancellationToken cancellation)
@@ -361,9 +378,13 @@ internal sealed partial class ControllerServer
 
     private bool Matches(PreviewGrant grant, HttpContext context) =>
         ReferenceEquals(grant, Volatile.Read(ref preview)) &&
-        grant.Epoch == window.PreviewEpoch && !grant.Control.IsCancellationRequested &&
+        !grant.Control.IsCancellationRequested &&
         Equals(grant.Local, context.Connection.LocalIpAddress) &&
         Equals(grant.Remote, context.Connection.RemoteIpAddress) &&
+        CanContinueSharing(grant);
+
+    private bool CanContinueSharing(PreviewGrant grant) =>
+        grant.Epoch == window.PreviewEpoch &&
         store.CanShareScreen(grant.Device) &&
         (!grant.AllowsOtherScreens || store.CanShareOtherScreens(grant.Device));
 }

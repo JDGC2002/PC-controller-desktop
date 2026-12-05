@@ -176,7 +176,8 @@ internal sealed class DisplayRestoration : IDisposable
                         {
                             journal = journal with { Applied = live };
                             Write(Pending, journal);
-                            if (journal.Proposed.MatchesProposal(live))
+                            var multiple = journal.Proposed.ChangedModes(journal.Original) > 1;
+                            if (journal.Proposed.MatchesProposal(live, multiple))
                             {
                                 Mark("applied");
                                 var trial = Stopwatch.StartNew();
@@ -190,7 +191,8 @@ internal sealed class DisplayRestoration : IDisposable
                             }
                             else
                             {
-                                var difference = journal.Proposed.Difference(live, allowDriverScaling: true);
+                                var difference = journal.Proposed.Difference(live, allowDriverScaling: true,
+                                    allowDriverPosition: multiple);
                                 Record($"El controlador ajustó la configuración: {difference}.");
                                 File.WriteAllText(Path.Combine(Folder, "last-problem.txt"), difference ?? "");
                             }

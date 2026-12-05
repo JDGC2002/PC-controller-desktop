@@ -209,7 +209,8 @@ internal sealed partial class ControllerServer(PairingStore store, ControllerWin
             Volatile.Write(ref clipboardSession, images);
             await SendAsync(ws, new { type = "ready", wake, route, capabilities = new { power = true,
                 privateRoutes = true, preview = true, monitor = true, enhancedMonitor = true, monitorRegion = true,
-                displayAdapt = true, monitorThumbnails = true, monitorThumbnailBatch = true, monitorAudio = true },
+                displayAdapt = true, displayAdaptAcrossMonitors = true,
+                monitorThumbnails = true, monitorThumbnailBatch = true, monitorAudio = true },
                 clipboardImageKey = images.Key, powerEnabled }, cancellation);
             PowerConfirmation? power = null;
             while (!cancellation.IsCancellationRequested)

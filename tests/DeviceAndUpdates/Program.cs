@@ -64,6 +64,7 @@ try
         }
     }
     if (args.Contains("--exercise-display")) await TestDisplayRestorationAsync();
+    if (args.Contains("--exercise-display-group")) await TestDisplayGroupAsync();
     TestClipboardImages();
     var mono = new NAudio.Wave.WaveFormat(48000, 16, 1);
     Require(MonitorPcm.Supports(mono) &&
@@ -79,6 +80,24 @@ try
     Console.WriteLine("Vinculación, catálogo, integridad del instalador, red, monitores y portapapeles verificados.");
 }
 finally { Directory.Delete(directory, recursive: true); }
+
+static async Task TestDisplayGroupAsync()
+{
+    Require(ScreenPreview.IsInteractive(), "The group test requires an unlocked Windows session.");
+    var original = DisplayConfiguration.Current() ?? throw new InvalidOperationException("No active monitor configuration.");
+    var group = original.ProposeGroup(Enumerable.Range(0, original.Sources.Length), 16.0 / 9);
+    Require(group.Count >= 2, "The group test needs at least two compatible monitors.");
+    using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(12));
+    using var restore = await DisplayRestoration.StartAsync(Guid.NewGuid().ToString("N"), original, group.Mode, timeout.Token)
+        ?? throw new InvalidOperationException("Windows did not apply and verify the combination.");
+    Require(DisplayConfiguration.Current() is { } adopted && group.Mode.MatchesProposal(adopted, multiple: true),
+        "The group must match the validated modes while active.");
+    restore.Confirm();
+    restore.Dispose();
+    while (DisplayConfiguration.Current() is not { } recovered || !original.Matches(recovered))
+        await Task.Delay(100, timeout.Token);
+    Console.WriteLine($"{group.Count} monitores adaptados y restaurados desde la misma configuración guardada.");
+}
 
 static async Task TestMonitorAudioAsync()
 {

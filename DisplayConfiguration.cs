@@ -119,6 +119,22 @@ internal sealed record DisplayConfiguration(byte[] Paths, byte[] Modes, string[]
         return null;
     }
 
+    public (DisplayConfiguration Mode, int Count, int FirstChanged) ProposeGroup(
+        IEnumerable<int> authorized, double aspect)
+    {
+        var candidate = this;
+        var count = 0;
+        var first = -1;
+        foreach (var index in authorized.Distinct())
+        {
+            if (index < 0 || index >= Count || candidate.Propose(index, aspect) is not { } next) continue;
+            candidate = next;
+            if (count == 0) first = index;
+            count++;
+        }
+        return (candidate, count, first);
+    }
+
     public bool SameTopology(DisplayConfiguration other)
     {
         if (Sources.Length != other.Sources.Length) return false;
@@ -133,10 +149,13 @@ internal sealed record DisplayConfiguration(byte[] Paths, byte[] Modes, string[]
     public bool Matches(DisplayConfiguration other)
         => Difference(other) is null;
 
-    public bool MatchesProposal(DisplayConfiguration other)
-        => Difference(other, allowDriverScaling: true) is null;
+    public bool MatchesProposal(DisplayConfiguration other, bool multiple = false)
+        => Difference(other, allowDriverScaling: true, allowDriverPosition: multiple) is null;
 
-    internal string? Difference(DisplayConfiguration other, bool allowDriverScaling = false)
+    public int ChangedModes(DisplayConfiguration original) => Enumerable.Range(0, Count).Count(index =>
+        Bounds(index).Size != original.Bounds(original.FindSource(Sources[index])).Size);
+
+    internal string? Difference(DisplayConfiguration other, bool allowDriverScaling = false, bool allowDriverPosition = false)
     {
         if (!SameTopology(other)) return "topología";
         for (var i = 0; i < Count; i++)
@@ -144,7 +163,21 @@ internal sealed record DisplayConfiguration(byte[] Paths, byte[] Modes, string[]
             var j = Array.IndexOf(other.Targets, Targets[i]);
             var a = Paths.AsSpan(i * PathSize);
             var b = other.Paths.AsSpan(j * PathSize);
-            if (Bounds(i) != other.Bounds(j)) return $"{Sources[i]} dimensiones o posición ({Bounds(i)} / {other.Bounds(j)})";
+            var expected = Bounds(i);
+            var observed = other.Bounds(j);
+            if (expected.Size != observed.Size || !allowDriverPosition && expected.Location != observed.Location)
+                return $"{Sources[i]} dimensiones o posición ({expected} / {observed})";
+            if (allowDriverPosition)
+            {
+                for (var k = 0; k < i; k++)
+                {
+                    var before = Bounds(k).Location;
+                    var after = other.Bounds(Array.IndexOf(other.Targets, Targets[k])).Location;
+                    if ((long)(expected.X - before.X) * (observed.X - after.X) < 0 ||
+                        (long)(expected.Y - before.Y) * (observed.Y - after.Y) < 0)
+                        return $"{Sources[i]} cambió de lado respecto de otro monitor";
+                }
+            }
             if (Color[i] != other.Color[j]) return $"{Sources[i]} color";
             if (Dpi[i] != other.Dpi[j]) return $"{Sources[i]} DPI ({Dpi[i]} / {other.Dpi[j]})";
             if (!a.Slice(40, 4).SequenceEqual(b.Slice(40, 4)) ||
