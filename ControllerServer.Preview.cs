@@ -8,7 +8,7 @@ internal sealed partial class ControllerServer
 {
     private sealed record PreviewGrant(PreviewTicket Ticket, string Device, IPAddress? Local, IPAddress? Remote, string Route,
         long Epoch, CancellationToken Control, bool Monitor, int RequestId, ScreenPreview.Display Display, bool Enhanced,
-        bool Regional, bool Adaptable)
+        bool Regional, bool Adaptable, bool AllowsOtherScreens)
     {
         public object Gate { get; } = new();
         public CancellationTokenSource? Stream { get; set; }
@@ -19,6 +19,7 @@ internal sealed partial class ControllerServer
         public DisplayRestoration? Adaptation { get; set; }
         public DisplayOffer? Offer { get; set; }
         public long AdaptationUntil;
+        public long NextThumbnail { get; set; }
 
         public void Stop()
         {
@@ -60,7 +61,8 @@ internal sealed partial class ControllerServer
         var enhanced = monitor && payload.TryGetProperty("enhanced", out var capability) &&
             capability.ValueKind == JsonValueKind.True;
         var available = ScreenPreview.Displays();
-        var displays = enhanced && store.CanShareOtherScreens(hash) ? available : available.Where(item => item.Primary).ToArray();
+        var allowsOtherScreens = enhanced && store.CanShareOtherScreens(hash);
+        var displays = allowsOtherScreens ? available : available.Where(item => item.Primary).ToArray();
         var requestedDisplay = enhanced && payload.TryGetProperty("display", out var displayField) &&
             displayField.ValueKind == JsonValueKind.String ? displayField.GetString() : null;
         var display = displays.FirstOrDefault(item => item.Id == requestedDisplay) ?? displays.FirstOrDefault();
@@ -72,7 +74,8 @@ internal sealed partial class ControllerServer
         var regional = enhanced && payload.TryGetProperty("regional", out var regionFlag) && regionFlag.ValueKind == JsonValueKind.True;
         var adaptable = regional && payload.TryGetProperty("adaptable", out var adaptFlag) && adaptFlag.ValueKind == JsonValueKind.True;
         var grant = new PreviewGrant(new PreviewTicket(), hash, context.Connection.LocalIpAddress, context.Connection.RemoteIpAddress,
-            route, window.PreviewEpoch, cancellation, monitor, requestId, display, enhanced, regional, adaptable)
+            route, window.PreviewEpoch, cancellation, monitor, requestId, display, enhanced, regional, adaptable,
+            allowsOtherScreens)
         {
             Viewport = enhanced ? ReadViewport(payload) : Size.Empty,
         };
@@ -233,6 +236,32 @@ internal sealed partial class ControllerServer
 
     private void StopPreview() => Interlocked.Exchange(ref preview, null)?.Stop();
 
+    private async Task SendMonitorThumbnailAsync(WebSocket socket, HttpContext context, JsonElement payload,
+        CancellationToken cancellation)
+    {
+        var grant = Volatile.Read(ref preview);
+        if (grant is not { Enhanced: true, Stream.IsCancellationRequested: false } ||
+            !ReadNumber(payload, "id", out var request) || request != grant.RequestId ||
+            !payload.TryGetProperty("display", out var id) || id.ValueKind != JsonValueKind.String ||
+            !Matches(grant, context)) return;
+        var now = Environment.TickCount64;
+        if (now < grant.NextThumbnail) return;
+        grant.NextThumbnail = now + 700;
+        var monitor = ScreenPreview.Displays().FirstOrDefault(display => display.Id == id.GetString());
+        if (monitor is null || !CanShareThumbnail(grant, monitor)) return;
+        using var capture = new ScreenPreview();
+        var jpeg = capture.Capture(monitor, Size.Empty, 144, 5 * 1024, 45);
+        if (jpeg is null || !Matches(grant, context) || !CanShareThumbnail(grant, monitor) ||
+            !ScreenPreview.IsInteractive() || !ScreenPreview.IsCurrent(monitor)) return;
+
+        await SendAsync(socket, new { type = "preview.thumbnail", id = request,
+            display = monitor.Id, jpeg = Convert.ToBase64String(jpeg) }, cancellation);
+    }
+
+    private bool CanShareThumbnail(PreviewGrant grant, ScreenPreview.Display display) =>
+        display.Primary ? store.CanShareScreen(grant.Device) :
+            grant.AllowsOtherScreens && store.CanShareOtherScreens(grant.Device);
+
     private void ApplyPreviewViewport(HttpContext context, JsonElement payload)
     {
         var grant = Volatile.Read(ref preview);
@@ -327,5 +356,6 @@ internal sealed partial class ControllerServer
         grant.Epoch == window.PreviewEpoch && !grant.Control.IsCancellationRequested &&
         Equals(grant.Local, context.Connection.LocalIpAddress) &&
         Equals(grant.Remote, context.Connection.RemoteIpAddress) &&
-        (grant.Display.Primary ? store.CanShareScreen(grant.Device) : store.CanShareOtherScreens(grant.Device));
+        store.CanShareScreen(grant.Device) &&
+        (!grant.AllowsOtherScreens || store.CanShareOtherScreens(grant.Device));
 }

@@ -51,6 +51,18 @@ try
         Require(DisplayConfiguration.Current() is { } after && configuration.Matches(after),
             "Validating candidate modes must preserve the current display configuration.");
     }
+    if (args.Contains("--inspect-thumbnails"))
+    {
+        Require(ScreenPreview.IsInteractive(), "Thumbnail verification requires an unlocked Windows session.");
+        using var capture = new ScreenPreview();
+        foreach (var display in ScreenPreview.Displays())
+        {
+            var jpeg = capture.Capture(display, Size.Empty, 144, 5 * 1024, 45);
+            Require(jpeg is { Length: > 4 and <= 5120 } && jpeg[0] == 255 && jpeg[1] == 216,
+                $"A bounded JPEG thumbnail is required for {display.Id}.");
+            Console.WriteLine($"Miniatura {display.Id}: {jpeg!.Length} bytes");
+        }
+    }
     if (args.Contains("--exercise-display")) await TestDisplayRestorationAsync();
     TestClipboardImages();
     Console.WriteLine("Vinculación, catálogo, integridad del instalador, red, monitores y portapapeles verificados.");
