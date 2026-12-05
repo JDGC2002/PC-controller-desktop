@@ -65,9 +65,62 @@ try
     }
     if (args.Contains("--exercise-display")) await TestDisplayRestorationAsync();
     TestClipboardImages();
+    var mono = new NAudio.Wave.WaveFormat(48000, 16, 1);
+    Require(MonitorPcm.Supports(mono) &&
+        MonitorPcm.Convert(mono, new byte[] { 0, 64, 0, 192 }).SequenceEqual(
+            new byte[] { 0, 64, 0, 64, 0, 192, 0, 192 }),
+        "Mono audio must be duplicated into little-endian stereo PCM.");
+    var floating = NAudio.Wave.WaveFormat.CreateIeeeFloatWaveFormat(48000, 2);
+    byte[] stereo = [.. BitConverter.GetBytes(.5f), .. BitConverter.GetBytes(-.5f)];
+    Require(MonitorPcm.Supports(floating) &&
+        MonitorPcm.Convert(floating, stereo).SequenceEqual(new byte[] { 0, 64, 0, 192 }),
+        "Float loopback samples must convert to signed PCM.");
+    if (args.Contains("--inspect-audio")) await TestMonitorAudioAsync();
     Console.WriteLine("Vinculación, catálogo, integridad del instalador, red, monitores y portapapeles verificados.");
 }
 finally { Directory.Delete(directory, recursive: true); }
+
+static async Task TestMonitorAudioAsync()
+{
+    using var capture = new NAudio.Wave.WasapiLoopbackCapture();
+    var format = capture.WaveFormat;
+    Require(MonitorPcm.Supports(format), "The current output format must be supported.");
+    var received = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+    capture.DataAvailable += (_, args) =>
+    {
+        var frame = MonitorPcm.Convert(format, args.Buffer.AsSpan(0, args.BytesRecorded));
+        if (frame.Any(sample => sample != 0)) received.TrySetResult(frame.Length);
+    };
+    using var tone = new MemoryStream();
+    using (var wave = new BinaryWriter(tone, System.Text.Encoding.ASCII, leaveOpen: true))
+    {
+        const int rate = 48000;
+        wave.Write("RIFF"u8);
+        wave.Write(36 + rate);
+        wave.Write("WAVEfmt "u8);
+        wave.Write(16);
+        wave.Write((short)1);
+        wave.Write((short)1);
+        wave.Write(rate);
+        wave.Write(rate * 2);
+        wave.Write((short)2);
+        wave.Write((short)16);
+        wave.Write("data"u8);
+        wave.Write(rate);
+        for (int i = 0; i < rate / 2; i++) wave.Write((short)(350 * Math.Sin(2 * Math.PI * 440 * i / rate)));
+    }
+    tone.Position = 0;
+    using var playback = new System.Media.SoundPlayer(tone);
+    capture.StartRecording();
+    try
+    {
+        await Task.Delay(120);
+        playback.Play();
+        var bytes = await received.Task.WaitAsync(TimeSpan.FromSeconds(4));
+        Console.WriteLine($"WASAPI loopback: {format.SampleRate} Hz, paquete estéreo de {bytes} bytes con señal.");
+    }
+    finally { capture.StopRecording(); }
+}
 
 static async Task TestDisplayRestorationAsync()
 {

@@ -37,7 +37,8 @@ internal sealed class ScreenPreview : IDisposable
         finally { CloseDesktop(desktop); }
     }
 
-    public byte[]? Capture(Display display, Size viewport, int limit, int maxBytes, long quality, Rectangle? region = null)
+    public byte[]? Capture(Display display, Size viewport, int limit, int maxBytes, long quality,
+        Rectangle? region = null, bool showCursor = true)
     {
         if (!IsInteractive() || !IsCurrent(display)) return null;
         var bounds = region ?? display.Bounds;
@@ -55,7 +56,7 @@ internal sealed class ScreenPreview : IDisposable
                 {
                     if (!CopyScaled(graphics, bounds, size)) return null;
                     var cursor = Cursor.Position;
-                    if (bounds.Contains(cursor))
+                    if (showCursor && bounds.Contains(cursor))
                     {
                         var x = (cursor.X - bounds.X) * size.Width / bounds.Width;
                         var y = (cursor.Y - bounds.Y) * size.Height / bounds.Height;

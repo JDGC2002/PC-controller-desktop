@@ -20,6 +20,8 @@ internal sealed partial class ControllerServer
         public DisplayOffer? Offer { get; set; }
         public long AdaptationUntil;
         public long NextThumbnail { get; set; }
+        public PreviewTicket? AudioTicket { get; set; }
+        public bool AudioPlaying { get; set; }
 
         public void Stop()
         {
@@ -242,20 +244,26 @@ internal sealed partial class ControllerServer
         var grant = Volatile.Read(ref preview);
         if (grant is not { Enhanced: true, Stream.IsCancellationRequested: false } ||
             !ReadNumber(payload, "id", out var request) || request != grant.RequestId ||
-            !payload.TryGetProperty("display", out var id) || id.ValueKind != JsonValueKind.String ||
             !Matches(grant, context)) return;
         var now = Environment.TickCount64;
         if (now < grant.NextThumbnail) return;
-        grant.NextThumbnail = now + 700;
-        var monitor = ScreenPreview.Displays().FirstOrDefault(display => display.Id == id.GetString());
-        if (monitor is null || !CanShareThumbnail(grant, monitor)) return;
+        var id = payload.TryGetProperty("display", out var field) && field.ValueKind == JsonValueKind.String
+            ? field.GetString() : null;
+        grant.NextThumbnail = now + (id is null ? 900 : 700);
         using var capture = new ScreenPreview();
-        var jpeg = capture.Capture(monitor, Size.Empty, 144, 5 * 1024, 45);
-        if (jpeg is null || !Matches(grant, context) || !CanShareThumbnail(grant, monitor) ||
-            !ScreenPreview.IsInteractive() || !ScreenPreview.IsCurrent(monitor)) return;
-
-        await SendAsync(socket, new { type = "preview.thumbnail", id = request,
-            display = monitor.Id, jpeg = Convert.ToBase64String(jpeg) }, cancellation);
+        var monitors = ScreenPreview.Displays().Where(display => id is null || display.Id == id).Take(16);
+        foreach (var monitor in monitors)
+        {
+            if (!Matches(grant, context)) break;
+            if (!CanShareThumbnail(grant, monitor)) continue;
+            var jpeg = id is null
+                ? capture.Capture(monitor, Size.Empty, 240, 12 * 1024, 62, showCursor: false)
+                : capture.Capture(monitor, Size.Empty, 144, 5 * 1024, 45, showCursor: false);
+            if (jpeg is null || !Matches(grant, context) || !CanShareThumbnail(grant, monitor) ||
+                !ScreenPreview.IsInteractive() || !ScreenPreview.IsCurrent(monitor)) continue;
+            await SendAsync(socket, new { type = "preview.thumbnail", id = request,
+                display = monitor.Id, jpeg = Convert.ToBase64String(jpeg) }, cancellation);
+        }
     }
 
     private bool CanShareThumbnail(PreviewGrant grant, ScreenPreview.Display display) =>
