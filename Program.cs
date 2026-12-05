@@ -9,6 +9,11 @@ internal static class Program
     {
         ApplicationConfiguration.Initialize();
         var args = Environment.GetCommandLineArgs()[1..];
+        if (args is ["--display-guardian"])
+        {
+            DisplayRestoration.Guard();
+            return;
+        }
         var selection = AccessSelection.Load();
         AccessNetwork network;
         try { network = AccessNetwork.Parse(args, selection, resolveAddresses: false); }
@@ -19,6 +24,7 @@ internal static class Program
         }
         using var mutex = new Mutex(true, $@"Local\PCController.Desktop.{network.Port}", out var first);
         if (!first) return;
+        DisplayRestoration.LaunchRecovery();
 
         try { DesktopPreferences.MigrateStartAtSignIn(); }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or SecurityException) { }

@@ -7,7 +7,8 @@ using System.Text.Json;
 internal sealed partial class ControllerServer
 {
     private sealed record PreviewGrant(PreviewTicket Ticket, string Device, IPAddress? Local, IPAddress? Remote, string Route,
-        long Epoch, CancellationToken Control, bool Monitor, int RequestId, ScreenPreview.Display Display, bool Enhanced, bool Regional)
+        long Epoch, CancellationToken Control, bool Monitor, int RequestId, ScreenPreview.Display Display, bool Enhanced,
+        bool Regional, bool Adaptable)
     {
         public object Gate { get; } = new();
         public CancellationTokenSource? Stream { get; set; }
@@ -15,12 +16,18 @@ internal sealed partial class ControllerServer
         public Size Viewport { get; set; }
         public Rectangle Region { get; set; } = new(0, 0, 65535, 65535);
         public int RegionRevision { get; set; }
+        public DisplayRestoration? Adaptation { get; set; }
+        public DisplayOffer? Offer { get; set; }
+        public long AdaptationUntil;
 
         public void Stop()
         {
             lock (Gate)
             {
                 ReleasePointer();
+                Adaptation?.Dispose();
+                Adaptation = null;
+                Offer = null;
                 Stream?.Cancel();
                 Stream = null;
             }
@@ -62,13 +69,14 @@ internal sealed partial class ControllerServer
             await SendAsync(ws, new { type = "preview.denied", id = requestId, message = "Windows no tiene un monitor disponible." }, cancellation);
             return;
         }
+        var regional = enhanced && payload.TryGetProperty("regional", out var regionFlag) && regionFlag.ValueKind == JsonValueKind.True;
+        var adaptable = regional && payload.TryGetProperty("adaptable", out var adaptFlag) && adaptFlag.ValueKind == JsonValueKind.True;
         var grant = new PreviewGrant(new PreviewTicket(), hash, context.Connection.LocalIpAddress, context.Connection.RemoteIpAddress,
-            route, window.PreviewEpoch, cancellation, monitor, requestId, display, enhanced, regional)
+            route, window.PreviewEpoch, cancellation, monitor, requestId, display, enhanced, regional, adaptable)
         {
             Viewport = enhanced ? ReadViewport(payload) : Size.Empty,
         };
         Interlocked.Exchange(ref preview, grant)?.Stop();
-        var regional = enhanced && payload.TryGetProperty("regional", out var regionFlag) && regionFlag.ValueKind == JsonValueKind.True;
         if (enhanced)
         {
             var monitors = displays.Select((item, index) => new
@@ -76,18 +84,18 @@ internal sealed partial class ControllerServer
                 id = item.Id, index = index + 1, primary = item.Primary,
                 width = item.Bounds.Width, height = item.Bounds.Height,
             });
-            await SendAsync(ws, new { type = "preview.ticket", id = requestId, ticket = grant.Ticket.Value,
-                display = display.Id, monitors, cursor, otherDisplaysBlocked = available.Length > displays.Length }, cancellation);
-        }
-        else await SendAsync(ws, new { type = "preview.ticket", id = requestId, ticket = grant.Ticket.Value }, cancellation);
-    }
-
             var location = Cursor.Position;
             var cursor = display.Bounds.Contains(location) ? new
             {
                 x = (double)(location.X - display.Bounds.X) / display.Bounds.Width,
                 y = (double)(location.Y - display.Bounds.Y) / display.Bounds.Height,
             } : null;
+            await SendAsync(ws, new { type = "preview.ticket", id = requestId, ticket = grant.Ticket.Value,
+                display = display.Id, monitors, cursor, otherDisplaysBlocked = available.Length > displays.Length }, cancellation);
+        }
+        else await SendAsync(ws, new { type = "preview.ticket", id = requestId, ticket = grant.Ticket.Value }, cancellation);
+    }
+
     public async Task PreviewAsync(HttpContext context)
     {
         if (!context.WebSockets.IsWebSocketRequest || context.Request.Path != "/preview")
@@ -133,6 +141,8 @@ internal sealed partial class ControllerServer
             var slow = 0;
             var fast = 0;
             byte[]? latest = null;
+            var lastRevision = -1;
+            var lastBounds = Rectangle.Empty;
             var lastSent = Stopwatch.StartNew();
             while (Matches(grant, context) && !lifetime.IsCancellationRequested)
             {
@@ -140,19 +150,49 @@ internal sealed partial class ControllerServer
                 Size viewport;
                 Rectangle region;
                 int revision;
-                lock (grant.Gate) (viewport, region, revision) = (grant.Viewport, grant.Region, grant.RegionRevision);
-            var lastRevision = -1;
+                lock (grant.Gate)
+                {
+                    (viewport, region, revision) = (grant.Viewport, grant.Region, grant.RegionRevision);
+                    if (grant.Adaptation is { Running: false })
+                    {
+                        grant.Adaptation.Dispose();
+                        grant.Adaptation = null;
+                    }
+                }
+                var display = CurrentPreviewDisplay(grant);
+                if (display is null) break;
                 var frame = grant.Monitor
-                    ? capture.Capture(grant.Display, viewport, resolutions[quality], 384 * 1024, 65 - 5 * quality,
-                        grant.Regional ? ScreenPreview.RegionBounds(grant.Display.Bounds, region) : null)
+                    ? capture.Capture(display, viewport, resolutions[quality], 384 * 1024, 65 - 5 * quality,
+                        grant.Regional ? ScreenPreview.RegionBounds(display.Bounds, region) : null)
                     : capture.Capture(grant.Display, Size.Empty, 640, 128 * 1024, 55);
+                if (frame is null && Environment.TickCount64 < Interlocked.Read(ref grant.AdaptationUntil))
+                {
+                    await Task.Delay(100, lifetime.Token);
+                    continue;
+                }
                 if (frame is null || !Matches(grant, context)) break;
                 // Refresh a static frame periodically so the client can still detect a stalled stream.
-                var unchanged = grant.Monitor && revision == lastRevision && latest is not null && frame.AsSpan().SequenceEqual(latest);
+                var unchanged = grant.Monitor && revision == lastRevision && lastBounds == display.Bounds &&
+                    latest is not null && frame.AsSpan().SequenceEqual(latest);
                 if (!unchanged || lastSent.ElapsedMilliseconds >= 1000)
                 {
                     using var transfer = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token);
                     transfer.CancelAfter(TimeSpan.FromSeconds(3));
+                    if (grant.Regional)
+                    {
+                        var header = new byte[grant.Adaptable ? 28 : 20];
+                        BinaryPrimitives.WriteInt32BigEndian(header, revision);
+                        BinaryPrimitives.WriteInt32BigEndian(header.AsSpan(4), region.Left);
+                        BinaryPrimitives.WriteInt32BigEndian(header.AsSpan(8), region.Top);
+                        BinaryPrimitives.WriteInt32BigEndian(header.AsSpan(12), region.Right);
+                        BinaryPrimitives.WriteInt32BigEndian(header.AsSpan(16), region.Bottom);
+                        if (grant.Adaptable)
+                        {
+                            BinaryPrimitives.WriteInt32BigEndian(header.AsSpan(20), display.Bounds.Width);
+                            BinaryPrimitives.WriteInt32BigEndian(header.AsSpan(24), display.Bounds.Height);
+                        }
+                        await socket.SendAsync(header.AsMemory(), WebSocketMessageType.Binary, false, transfer.Token);
+                    }
                     await socket.SendAsync(frame.AsMemory(), WebSocketMessageType.Binary, true, transfer.Token);
                     if (grant.Monitor)
                     {
@@ -160,7 +200,10 @@ internal sealed partial class ControllerServer
                         var receipt = await socket.ReceiveAsync(ack.AsMemory(), transfer.Token);
                         if (receipt is not { MessageType: WebSocketMessageType.Binary, Count: 1, EndOfMessage: true } ||
                             ack[0] != 0) break;
+                        lock (grant.Gate) grant.Adaptation?.Renew();
                         latest = frame;
+                        lastRevision = revision;
+                        lastBounds = display.Bounds;
                         lastSent.Restart();
                         var elapsed = clock.ElapsedMilliseconds;
                         slow = elapsed > 145 ? slow + 1 : 0;
@@ -174,16 +217,6 @@ internal sealed partial class ControllerServer
             }
         }
         catch (Exception error) when (error is OperationCanceledException or WebSocketException or IOException or JsonException or InvalidOperationException)
-                    if (grant.Regional)
-                    {
-                        var header = new byte[20];
-                        BinaryPrimitives.WriteInt32BigEndian(header, revision);
-                        BinaryPrimitives.WriteInt32BigEndian(header.AsSpan(4), region.Left);
-                        BinaryPrimitives.WriteInt32BigEndian(header.AsSpan(8), region.Top);
-                        BinaryPrimitives.WriteInt32BigEndian(header.AsSpan(12), region.Right);
-                        BinaryPrimitives.WriteInt32BigEndian(header.AsSpan(16), region.Bottom);
-                        await socket.SendAsync(header.AsMemory(), WebSocketMessageType.Binary, false, transfer.Token);
-                    }
         {
             // End preview independently of the control channel.
         }
@@ -193,7 +226,6 @@ internal sealed partial class ControllerServer
             {
                 Interlocked.CompareExchange(ref preview, null, grant);
                 grant.Stop();
-                        lastRevision = revision;
                 window.UpdateSharing(-1);
             }
         }
@@ -217,28 +249,6 @@ internal sealed partial class ControllerServer
         ReadNumber(payload, "width", out var width) && ReadNumber(payload, "height", out var height) && width > 0 && height > 0
             ? new Size(Math.Clamp(width, 128, 1920), Math.Clamp(height, 128, 1920)) : Size.Empty;
 
-    private void ApplyMonitorPointer(HttpContext context, JsonElement payload)
-    {
-        var grant = Volatile.Read(ref preview);
-        if (grant is not { Monitor: true } ||
-            !payload.TryGetProperty("phase", out var field) || field.ValueKind != JsonValueKind.String) return;
-        if (grant.Enhanced && (!ReadNumber(payload, "id", out var id) || id != grant.RequestId)) return;
-        var phase = field.GetString();
-        if (phase is not ("cancel" or "move" or "down" or "up" or "click" or "right" or "scroll")) return;
-        lock (grant.Gate)
-        {
-            if (grant.Stream is null || !Matches(grant, context) || !ScreenPreview.IsInteractive()) return;
-            if (phase == "cancel") { grant.ReleasePointer(); return; }
-            if (!ReadNumber(payload, "x", out var x) || x is < 0 or > 65535 ||
-                !ReadNumber(payload, "y", out var y) || y is < 0 or > 65535 ||
-                !ScreenPreview.MovePointer(grant.Display, x, y))
-            {
-                if (phase == "up") grant.ReleasePointer();
-                return;
-            }
-            switch (phase)
-            {
-                case "click" when !grant.Dragging:
     private void ApplyPreviewRegion(HttpContext context, JsonElement payload)
     {
         var grant = Volatile.Read(ref preview);
@@ -257,6 +267,33 @@ internal sealed partial class ControllerServer
         }
     }
 
+    private void ApplyMonitorPointer(HttpContext context, JsonElement payload)
+    {
+        var grant = Volatile.Read(ref preview);
+        if (grant is not { Monitor: true } ||
+            !payload.TryGetProperty("phase", out var field) || field.ValueKind != JsonValueKind.String) return;
+        if (grant.Enhanced && (!ReadNumber(payload, "id", out var id) || id != grant.RequestId)) return;
+        var phase = field.GetString();
+        if (phase is not ("cancel" or "move" or "down" or "up" or "click" or "right" or "scroll")) return;
+        lock (grant.Gate)
+        {
+            if (grant.Stream is null || !Matches(grant, context) || !ScreenPreview.IsInteractive()) return;
+            if (phase == "cancel") { grant.ReleasePointer(); return; }
+            if (grant.Regional && (!ReadNumber(payload, "revision", out var revision) || revision != grant.RegionRevision))
+                return;
+            if (!ReadNumber(payload, "x", out var x) || x is < 0 or > 65535 ||
+                !ReadNumber(payload, "y", out var y) || y is < 0 or > 65535 ||
+                CurrentPreviewDisplay(grant) is not { } display ||
+                (grant.Adaptable && (!ReadNumber(payload, "screenWidth", out var width) || width != display.Bounds.Width ||
+                    !ReadNumber(payload, "screenHeight", out var height) || height != display.Bounds.Height)) ||
+                !ScreenPreview.MovePointer(display, x, y))
+            {
+                if (phase == "up") grant.ReleasePointer();
+                return;
+            }
+            switch (phase)
+            {
+                case "click" when !grant.Dragging:
                     WindowsInput.Button("left", true);
                     WindowsInput.Button("left", false);
                     break;
@@ -269,8 +306,6 @@ internal sealed partial class ControllerServer
                     grant.Dragging = true;
                     break;
                 case "up":
-            if (grant.Regional && (!ReadNumber(payload, "revision", out var revision) || revision != grant.RegionRevision))
-                return;
                     grant.ReleasePointer();
                     break;
                 case "scroll" when !grant.Dragging && ReadNumber(payload, "delta", out var delta):

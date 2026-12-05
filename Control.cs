@@ -208,7 +208,8 @@ internal sealed partial class ControllerServer(PairingStore store, ControllerWin
                 route, cancellation);
             Volatile.Write(ref clipboardSession, images);
             await SendAsync(ws, new { type = "ready", wake, route, capabilities = new { power = true,
-                privateRoutes = true, preview = true, monitor = true, enhancedMonitor = true, monitorRegion = true },
+                privateRoutes = true, preview = true, monitor = true, enhancedMonitor = true, monitorRegion = true,
+                displayAdapt = true },
                 clipboardImageKey = images.Key, powerEnabled }, cancellation);
             PowerConfirmation? power = null;
             while (!cancellation.IsCancellationRequested)
@@ -241,10 +242,13 @@ internal sealed partial class ControllerServer(PairingStore store, ControllerWin
                     case "preview.viewport":
                         ApplyPreviewViewport(context, payload);
                         break;
-                    case "monitor.pointer":
                     case "preview.region":
                         ApplyPreviewRegion(context, payload);
                         break;
+                    case "display.adapt":
+                        await HandleDisplayAdaptationAsync(ws, context, payload, cancellation);
+                        break;
+                    case "monitor.pointer":
                         ApplyMonitorPointer(context, payload);
                         break;
                     case "power.prepare":

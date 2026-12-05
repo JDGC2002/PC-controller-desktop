@@ -5,6 +5,12 @@ using System.Net.WebSockets;
 using System.Security.Cryptography;
 using System.Text.Json;
 
+if (args is ["--display-guardian"])
+{
+    DisplayRestoration.Guard();
+    return;
+}
+
 var directory = Directory.CreateTempSubdirectory("pc-controller-tests-").FullName;
 try
 {
@@ -17,10 +23,58 @@ try
     Require(crop == new Rectangle(-2560, -120, 2560, 1440), "The ultrawide crop must retain the secondary monitor origin.");
     Require(ScreenPreview.RegionBounds(desktop, new Rectangle(0, 0, 65535, 65535)) == desktop,
         "The full region must cover every pixel of the display.");
+    var now = DateTime.UtcNow;
+    Require(DisplayRestoration.HasLease(now.AddSeconds(-7), now), "Recent preview acknowledgements extend the lease.");
+    Require(!DisplayRestoration.HasLease(now.AddSeconds(-8), now), "A silent disconnect expires the lease.");
+    Require(!DisplayRestoration.HasLease(now.AddSeconds(30), now), "A wall-clock change must not prolong the lease.");
+    if (args.Contains("--inspect-display") && DisplayConfiguration.Current() is { } configuration)
+    {
+        foreach (var source in configuration.Sources.Distinct())
+        {
+            var index = configuration.FindSource(source);
+            var candidate = configuration.Propose(index, 16.0 / 9);
+            Console.WriteLine($"{source}: {configuration.Describe(index)} → {candidate?.Describe(index) ?? "sin modo temporal validado"}");
+        }
+        Require(DisplayConfiguration.Current() is { } after && configuration.Matches(after),
+            "Validating candidate modes must preserve the current display configuration.");
+    }
+    if (args.Contains("--exercise-display")) await TestDisplayRestorationAsync();
     TestClipboardImages();
     Console.WriteLine("Vinculación, catálogo, integridad del instalador, red, monitores y portapapeles verificados.");
 }
 finally { Directory.Delete(directory, recursive: true); }
+
+static async Task TestDisplayRestorationAsync()
+{
+    Require(ScreenPreview.IsInteractive(), "The display test requires an unlocked Windows session.");
+    var original = DisplayConfiguration.Current() ?? throw new InvalidOperationException("No active display configuration.");
+    var proposals = ScreenPreview.Displays().Where(display => !display.Primary)
+        .Select(display => original.FindSource(display.Id)).Where(index => index >= 0)
+        .Select(index => (Index: index, Mode: original.Propose(index, 16.0 / 9)))
+        .Where(proposal => proposal.Mode is not null).ToArray();
+    Require(proposals.Length > 0, "A compatible secondary display is required.");
+    var (index, proposed) = proposals[0];
+    foreach (var silent in new[] { false, true })
+    {
+        var timer = System.Diagnostics.Stopwatch.StartNew();
+        using var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(12));
+        using var trial = await DisplayRestoration.StartAsync(Guid.NewGuid().ToString("N"), original, proposed!, cancellation.Token)
+            ?? throw new InvalidOperationException("The supervisor could not verify the applied mode.");
+        Require(DisplayConfiguration.Current() is { } during && proposed!.MatchesProposal(during), "The proposed mode must be active.");
+        Console.WriteLine($"{original.Describe(index)} → {proposed!.Describe(index)}");
+        trial.Confirm();
+        timer.Restart();
+        if (!silent) trial.Dispose();
+        while (timer.Elapsed < TimeSpan.FromSeconds(13))
+        {
+            if (DisplayConfiguration.Current() is { } current && original.Matches(current)) break;
+            await Task.Delay(100);
+        }
+        Require(DisplayConfiguration.Current() is { } restored && original.Matches(restored), "The recorded configuration must return.");
+        Console.WriteLine($"{(silent ? "Pérdida de pulso" : "Salida explícita")}: restaurado en {timer.Elapsed.TotalSeconds:0.0} s");
+        await Task.Delay(500);
+    }
+}
 
 static void TestClipboardImages()
 {
