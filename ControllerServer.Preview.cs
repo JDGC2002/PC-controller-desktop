@@ -8,7 +8,7 @@ internal sealed partial class ControllerServer
 {
     private sealed record PreviewGrant(PreviewTicket Ticket, string Device, IPAddress? Local, IPAddress? Remote, string Route,
         long Epoch, CancellationToken Control, bool Monitor, int RequestId, ScreenPreview.Display Display, bool Enhanced,
-        bool Regional, bool Adaptable, bool AllowsOtherScreens, MonitorDisplaySession DisplaySession)
+        bool Regional, bool Adaptable, bool AllowsOtherScreens, MonitorDisplaySession DisplaySession, bool LiveSelection)
     {
         public object Gate { get; } = new();
         public CancellationTokenSource? Stream { get; set; }
@@ -18,6 +18,7 @@ internal sealed partial class ControllerServer
         public int RegionRevision { get; set; }
         public DisplayOffer? Offer { get; set; }
         public ScreenPreview.Display? LastDisplay;
+        public int Selection { get; set; }
         public long NextThumbnail { get; set; }
         public PreviewTicket? AudioTicket { get; set; }
         public bool AudioPlaying { get; set; }
@@ -73,6 +74,8 @@ internal sealed partial class ControllerServer
         }
         var regional = enhanced && payload.TryGetProperty("regional", out var regionFlag) && regionFlag.ValueKind == JsonValueKind.True;
         var adaptable = regional && payload.TryGetProperty("adaptable", out var adaptFlag) && adaptFlag.ValueKind == JsonValueKind.True;
+        var liveSelection = adaptable && payload.TryGetProperty("liveSelection", out var liveFlag) &&
+            liveFlag.ValueKind == JsonValueKind.True;
         string? scope = null;
         if (adaptable && payload.TryGetProperty("monitorSession", out var scopeField) &&
             scopeField.ValueKind == JsonValueKind.String &&
@@ -87,26 +90,14 @@ internal sealed partial class ControllerServer
         }
         var grant = new PreviewGrant(new PreviewTicket(), hash, context.Connection.LocalIpAddress, context.Connection.RemoteIpAddress,
             route, window.PreviewEpoch, cancellation, monitor, requestId, display, enhanced, regional, adaptable,
-            allowsOtherScreens, session)
+            allowsOtherScreens, session, liveSelection)
         {
             Viewport = enhanced ? ReadViewport(payload) : Size.Empty,
         };
         Interlocked.Exchange(ref preview, grant)?.Stop();
         if (enhanced)
         {
-            var monitors = displays.Select((item, index) => new
-            {
-                id = item.Id, index = index + 1, primary = item.Primary,
-                width = item.Bounds.Width, height = item.Bounds.Height,
-            });
-            var location = Cursor.Position;
-            var cursor = display.Bounds.Contains(location) ? new
-            {
-                x = (double)(location.X - display.Bounds.X) / display.Bounds.Width,
-                y = (double)(location.Y - display.Bounds.Y) / display.Bounds.Height,
-            } : null;
-            await SendAsync(ws, new { type = "preview.ticket", id = requestId, ticket = grant.Ticket.Value,
-                display = display.Id, monitors, cursor, otherDisplaysBlocked = available.Length > displays.Length }, cancellation);
+            await SendPreviewDisplaysAsync(ws, grant, display, available.Length, displays, ticket: grant.Ticket.Value, cancellation);
             if (scope is not null)
             {
                 var operation = session.ActiveOperation;
@@ -115,6 +106,55 @@ internal sealed partial class ControllerServer
             }
         }
         else await SendAsync(ws, new { type = "preview.ticket", id = requestId, ticket = grant.Ticket.Value }, cancellation);
+    }
+
+    private static Task SendPreviewDisplaysAsync(WebSocket ws, PreviewGrant grant, ScreenPreview.Display display,
+        int available, ScreenPreview.Display[] displays, string? ticket, CancellationToken cancellation)
+    {
+        var monitors = displays.Select((item, index) => new
+        {
+            id = item.Id, index = index + 1, primary = item.Primary,
+            width = item.Bounds.Width, height = item.Bounds.Height,
+        });
+        var location = Cursor.Position;
+        var cursor = display.Bounds.Contains(location) ? new
+        {
+            x = (double)(location.X - display.Bounds.X) / display.Bounds.Width,
+            y = (double)(location.Y - display.Bounds.Y) / display.Bounds.Height,
+        } : null;
+        return SendAsync(ws, new { type = ticket is null ? "preview.selection" : "preview.ticket",
+            id = grant.RequestId, ticket, selection = grant.Selection, display = display.Id, monitors, cursor,
+            otherDisplaysBlocked = available > displays.Length }, cancellation);
+    }
+
+    private async Task SelectPreviewDisplayAsync(WebSocket ws, HttpContext context, JsonElement payload,
+        CancellationToken cancellation)
+    {
+        var grant = Volatile.Read(ref preview);
+        if (grant is not { LiveSelection: true } ||
+            !ReadNumber(payload, "id", out var id) || id != grant.RequestId ||
+            !ReadNumber(payload, "selection", out var selection) || selection <= grant.Selection ||
+            !payload.TryGetProperty("display", out var field) || field.ValueKind != JsonValueKind.String ||
+            !Matches(grant, context)) return;
+        var available = ScreenPreview.Displays();
+        var displays = grant.AllowsOtherScreens ? available : available.Where(item => item.Primary).ToArray();
+        ScreenPreview.Display? display;
+        lock (grant.Gate)
+        {
+            if (!Matches(grant, context)) return;
+            var current = CurrentPreviewDisplay(grant);
+            var requested = field.GetString();
+            display = displays.FirstOrDefault(item => item.Id == requested) ??
+                displays.FirstOrDefault(item => item.Id == current.Id) ?? displays.FirstOrDefault();
+            if (display is null) return;
+            grant.ReleasePointer();
+            grant.Offer = null;
+            grant.LastDisplay = display;
+            grant.Region = new Rectangle(0, 0, 65535, 65535);
+            grant.RegionRevision = 0;
+            grant.Selection = selection;
+        }
+        await SendPreviewDisplaysAsync(ws, grant, display, available.Length, displays, ticket: null, cancellation);
     }
 
     public async Task PreviewAsync(HttpContext context)
@@ -163,6 +203,7 @@ internal sealed partial class ControllerServer
             var fast = 0;
             byte[]? latest = null;
             var lastRevision = -1;
+            var lastSelection = -1;
             var lastBounds = Rectangle.Empty;
             var lastSent = Stopwatch.StartNew();
             while (Matches(grant, context) && !lifetime.IsCancellationRequested)
@@ -171,12 +212,13 @@ internal sealed partial class ControllerServer
                 Size viewport;
                 Rectangle region;
                 int revision;
+                int selection;
+                ScreenPreview.Display display;
                 lock (grant.Gate)
                 {
-                    (viewport, region, revision) = (grant.Viewport, grant.Region, grant.RegionRevision);
+                    (viewport, region, revision, selection) = (grant.Viewport, grant.Region, grant.RegionRevision, grant.Selection);
+                    display = CurrentPreviewDisplay(grant);
                 }
-                var display = CurrentPreviewDisplay(grant);
-                if (display is null) break;
                 var frame = grant.Monitor
                     ? capture.Capture(display, viewport, resolutions[quality], 384 * 1024, 65 - 5 * quality,
                         grant.Regional ? ScreenPreview.RegionBounds(display.Bounds, region) : null)
@@ -188,7 +230,7 @@ internal sealed partial class ControllerServer
                 }
                 if (frame is null || !Matches(grant, context)) break;
                 // Refresh a static frame periodically so the client can still detect a stalled stream.
-                var unchanged = grant.Monitor && revision == lastRevision && lastBounds == display.Bounds &&
+                var unchanged = grant.Monitor && selection == lastSelection && revision == lastRevision && lastBounds == display.Bounds &&
                     latest is not null && frame.AsSpan().SequenceEqual(latest);
                 if (!unchanged || lastSent.ElapsedMilliseconds >= 1000)
                 {
@@ -196,7 +238,7 @@ internal sealed partial class ControllerServer
                     transfer.CancelAfter(TimeSpan.FromSeconds(3));
                     if (grant.Regional)
                     {
-                        var header = new byte[grant.Adaptable ? 28 : 20];
+                        var header = new byte[grant.LiveSelection ? 32 : grant.Adaptable ? 28 : 20];
                         BinaryPrimitives.WriteInt32BigEndian(header, revision);
                         BinaryPrimitives.WriteInt32BigEndian(header.AsSpan(4), region.Left);
                         BinaryPrimitives.WriteInt32BigEndian(header.AsSpan(8), region.Top);
@@ -207,6 +249,8 @@ internal sealed partial class ControllerServer
                             BinaryPrimitives.WriteInt32BigEndian(header.AsSpan(20), display.Bounds.Width);
                             BinaryPrimitives.WriteInt32BigEndian(header.AsSpan(24), display.Bounds.Height);
                         }
+                        if (grant.LiveSelection)
+                            BinaryPrimitives.WriteInt32BigEndian(header.AsSpan(28), selection);
                         await socket.SendAsync(header.AsMemory(), WebSocketMessageType.Binary, false, transfer.Token);
                     }
                     await socket.SendAsync(frame.AsMemory(), WebSocketMessageType.Binary, true, transfer.Token);
@@ -219,6 +263,7 @@ internal sealed partial class ControllerServer
                         if (Matches(grant, context)) grant.DisplaySession.Renew();
                         latest = frame;
                         lastRevision = revision;
+                        lastSelection = selection;
                         lastBounds = display.Bounds;
                         lastSent.Restart();
                         var elapsed = clock.ElapsedMilliseconds;
@@ -314,7 +359,7 @@ internal sealed partial class ControllerServer
             (long)right - left < 1024 || (long)bottom - top < 1024) return;
         lock (grant.Gate)
         {
-            if (!Matches(grant, context) || revision <= grant.RegionRevision) return;
+            if (!Matches(grant, context) || !MatchesSelection(grant, payload) || revision <= grant.RegionRevision) return;
             grant.ReleasePointer();
             grant.Region = Rectangle.FromLTRB(left, top, right, bottom);
             grant.RegionRevision = revision;
@@ -331,13 +376,14 @@ internal sealed partial class ControllerServer
         if (phase is not ("cancel" or "move" or "down" or "up" or "click" or "right" or "scroll")) return;
         lock (grant.Gate)
         {
-            if (grant.Stream is null || !Matches(grant, context) || !ScreenPreview.IsInteractive()) return;
+            if (grant.Stream is null || !Matches(grant, context) || !MatchesSelection(grant, payload) ||
+                !ScreenPreview.IsInteractive()) return;
             if (phase == "cancel") { grant.ReleasePointer(); return; }
             if (grant.Regional && (!ReadNumber(payload, "revision", out var revision) || revision != grant.RegionRevision))
                 return;
+            var display = CurrentPreviewDisplay(grant);
             if (!ReadNumber(payload, "x", out var x) || x is < 0 or > 65535 ||
                 !ReadNumber(payload, "y", out var y) || y is < 0 or > 65535 ||
-                CurrentPreviewDisplay(grant) is not { } display ||
                 (grant.Adaptable && (!ReadNumber(payload, "screenWidth", out var width) || width != display.Bounds.Width ||
                     !ReadNumber(payload, "screenHeight", out var height) || height != display.Bounds.Height)) ||
                 !ScreenPreview.MovePointer(display, x, y))
@@ -375,6 +421,9 @@ internal sealed partial class ControllerServer
         return payload.TryGetProperty(key, out var field) && field.ValueKind == JsonValueKind.Number &&
             field.TryGetInt32(out value);
     }
+
+    private static bool MatchesSelection(PreviewGrant grant, JsonElement payload) =>
+        !grant.LiveSelection || ReadNumber(payload, "selection", out var selection) && selection == grant.Selection;
 
     private bool Matches(PreviewGrant grant, HttpContext context) =>
         ReferenceEquals(grant, Volatile.Read(ref preview)) &&

@@ -1,3 +1,4 @@
+using System.Buffers.Binary;
 using System.Drawing;
 using System.Net;
 using System.Net.Sockets;
@@ -65,6 +66,7 @@ try
     }
     if (args.Contains("--exercise-display")) await TestDisplayRestorationAsync();
     if (args.Contains("--exercise-display-group")) await TestDisplayGroupAsync();
+    if (args.Contains("--exercise-monitor-selection")) await TestMonitorSelectionAsync(directory);
     TestClipboardImages();
     var mono = new NAudio.Wave.WaveFormat(48000, 16, 1);
     Require(MonitorPcm.Supports(mono) &&
@@ -80,6 +82,117 @@ try
     Console.WriteLine("Vinculación, catálogo, integridad del instalador, red, monitores y portapapeles verificados.");
 }
 finally { Directory.Delete(directory, recursive: true); }
+
+static async Task TestMonitorSelectionAsync(string directory)
+{
+    var original = DisplayConfiguration.Current() ?? throw new InvalidOperationException("Displays unavailable.");
+    var displays = ScreenPreview.Displays();
+    Require(displays.Length >= 2, "Monitor selection needs at least two displays.");
+    using var reservation = new TcpListener(IPAddress.Loopback, 0);
+    reservation.Start();
+    var port = ((IPEndPoint)reservation.LocalEndpoint).Port;
+    reservation.Stop();
+    var network = new AccessNetwork(port, null, null, false, true, []);
+    var store = new PairingStore(Path.Combine(directory, "monitor-selection"));
+    var pairedToken = Convert.ToHexString(RandomNumberGenerator.GetBytes(32));
+    var hash = PairingStore.Hash(pairedToken);
+    store.CompletePairing("Monitor selection test", pairedToken, null);
+    store.SetScreenPermission(hash, true);
+    store.SetOtherScreensPermission(hash, true);
+    System.Windows.Forms.WindowsFormsSynchronizationContext.AutoInstall = false;
+    using var window = new ControllerWindow(store, network, new AccessSelection());
+    using var host = new NetworkHost(store, window);
+    Require(host.Update(network) is { Listening: true }, "The monitor test needs a local server.");
+    using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+    using var control = NewSocket();
+    using var preview = NewSocket();
+    await Connect(control, "control");
+    await Send(control, new { v = 1, type = "auth", token = pairedToken });
+    Require((await ReceiveJson("ready")).GetProperty("capabilities").GetProperty("liveMonitorSelection").GetBoolean(),
+        "Server must advertise selection within the stream.");
+    await Send(control, new { type = "preview.start", id = 1, mode = "monitor", enhanced = true, regional = true,
+        adaptable = true, liveSelection = true, monitorSession = Guid.NewGuid().ToString("N"), display = displays[0].Id });
+    var ticket = (await ReceiveJson("preview.ticket")).GetProperty("ticket").GetString();
+    await ReceiveJson("display.adapt");
+    await Connect(preview, "preview");
+    await Send(preview, new { ticket });
+    await Frame(0, displays[0].Id);
+    await Send(control, new { type = "display.adapt", id = 1, action = "offer" });
+    var offer = await ReceiveJson("display.adapt");
+    Require(offer.GetProperty("status").GetString() == "offered", "Expected a compatible mode.");
+    var operation = offer.GetProperty("operation").GetString();
+    await Send(control, new { type = "display.adapt", id = 1, action = "apply", operation });
+    Require((await ReceiveJson("display.adapt")).GetProperty("status").GetString() == "trial",
+        "Expected the supervised trial.");
+    await Send(control, new { type = "display.adapt", id = 1, action = "keep", operation });
+    Require((await ReceiveJson("display.adapt")).GetProperty("status").GetString() == "kept",
+        "Expected the confirmed mode.");
+    var adapted = DisplayConfiguration.Current() ?? throw new InvalidOperationException("Adapted displays unavailable.");
+    Require(!original.Matches(adapted), "The test must actually change display settings.");
+    var elapsed = System.Diagnostics.Stopwatch.StartNew();
+    for (int selection = 1; elapsed.Elapsed < TimeSpan.FromSeconds(9); selection++)
+    {
+        var display = displays[selection % displays.Length].Id;
+        await Send(control, new { type = "preview.select", id = 1, selection, display });
+        var selected = await ReceiveJson("preview.selection");
+        Require(selected.GetProperty("display").GetString() == display, "Expected the requested display.");
+        await Frame(selection, display);
+        Require(DisplayConfiguration.Current() is { } current && adapted.Matches(current),
+            "Changing the streamed monitor must preserve every active display setting.");
+    }
+    await Send(control, new { type = "preview.stop" });
+    while (DisplayConfiguration.Current() is not { } reset || !original.Matches(reset))
+        await Task.Delay(100, timeout.Token);
+    Console.WriteLine("Cambio por una sola transmisión, configuración estable y restauración original verificados.");
+
+    ClientWebSocket NewSocket()
+    {
+        var socket = new ClientWebSocket();
+        var fingerprint = store.Certificate.GetCertHashString(HashAlgorithmName.SHA256);
+        socket.Options.RemoteCertificateValidationCallback = (_, certificate, _, _) =>
+            certificate?.GetCertHashString(HashAlgorithmName.SHA256) == fingerprint;
+        return socket;
+    }
+
+    Task Connect(ClientWebSocket socket, string path) =>
+        socket.ConnectAsync(new Uri($"wss://127.0.0.1:{port}/{path}"), timeout.Token);
+
+    ValueTask Send(ClientWebSocket socket, object payload) =>
+        socket.SendAsync(JsonSerializer.SerializeToUtf8Bytes(payload).AsMemory(), WebSocketMessageType.Text, true, timeout.Token);
+
+    async Task<JsonElement> ReceiveJson(string type)
+    {
+        var buffer = new byte[8192];
+        var result = await control.ReceiveAsync(buffer.AsMemory(), timeout.Token);
+        Require(result is { EndOfMessage: true, MessageType: WebSocketMessageType.Text }, "Expected a control response.");
+        using var json = JsonDocument.Parse(buffer.AsMemory(0, result.Count));
+        Require(json.RootElement.GetProperty("type").GetString() == type, $"Expected {type}.");
+        return json.RootElement.Clone();
+    }
+
+    async Task Frame(int selection, string display)
+    {
+        var buffer = new byte[400 * 1024];
+        while (true)
+        {
+            int offset = 0;
+            ValueWebSocketReceiveResult result;
+            do
+            {
+                result = await preview.ReceiveAsync(buffer.AsMemory(offset), timeout.Token);
+                Require(result.MessageType == WebSocketMessageType.Binary, "The original video socket must stay open.");
+                offset += result.Count;
+            } while (!result.EndOfMessage);
+            await preview.SendAsync(new byte[] { 0 }.AsMemory(), WebSocketMessageType.Binary, true, timeout.Token);
+            if (BinaryPrimitives.ReadInt32BigEndian(buffer.AsSpan(28)) != selection) continue;
+            var current = ScreenPreview.Displays().Single(item => item.Id == display);
+            Require(BinaryPrimitives.ReadInt32BigEndian(buffer.AsSpan(20)) == current.Bounds.Width &&
+                BinaryPrimitives.ReadInt32BigEndian(buffer.AsSpan(24)) == current.Bounds.Height,
+                "The frame must use the selected monitor dimensions.");
+            return;
+        }
+    }
+}
 
 static async Task TestDisplayGroupAsync()
 {

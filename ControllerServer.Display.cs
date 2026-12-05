@@ -82,15 +82,16 @@ internal sealed partial class ControllerServer
         }
     }
 
-    private static ScreenPreview.Display? CurrentPreviewDisplay(PreviewGrant grant)
+    private static ScreenPreview.Display CurrentPreviewDisplay(PreviewGrant grant)
     {
+        var selected = Volatile.Read(ref grant.LastDisplay) ?? grant.Display;
         if (grant.DisplaySession.IsTransitioning || grant.DisplaySession.Operation is not null)
         {
             var current = ScreenPreview.Displays().FirstOrDefault(display =>
-                display.Id == grant.Display.Id && display.Primary == grant.Display.Primary);
+                display.Id == selected.Id && display.Primary == selected.Primary);
             if (current is not null) Volatile.Write(ref grant.LastDisplay, current);
         }
-        return Volatile.Read(ref grant.LastDisplay) ?? grant.Display;
+        return Volatile.Read(ref grant.LastDisplay) ?? selected;
     }
 
     private async Task HandleDisplayAdaptationAsync(WebSocket socket, HttpContext context, JsonElement payload,
@@ -112,7 +113,7 @@ internal sealed partial class ControllerServer
         {
             case "offer":
                 var original = DisplayConfiguration.Current();
-                var index = original?.FindSource(grant.Display.Id) ?? -1;
+                var index = original?.FindSource(CurrentPreviewDisplay(grant).Id) ?? -1;
                 Size viewport;
                 lock (grant.Gate) viewport = grant.Viewport;
                 var aspect = viewport.IsEmpty ? 16.0 / 9 : (double)viewport.Width / viewport.Height;

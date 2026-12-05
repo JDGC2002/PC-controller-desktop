@@ -210,7 +210,8 @@ internal sealed partial class ControllerServer(PairingStore store, ControllerWin
             await SendAsync(ws, new { type = "ready", wake, route, capabilities = new { power = true,
                 privateRoutes = true, preview = true, monitor = true, enhancedMonitor = true, monitorRegion = true,
                 displayAdapt = true, displayAdaptAcrossMonitors = true,
-                monitorThumbnails = true, monitorThumbnailBatch = true, monitorAudio = true },
+                monitorThumbnails = true, monitorThumbnailBatch = true, monitorAudio = true,
+                liveMonitorSelection = true },
                 clipboardImageKey = images.Key, powerEnabled }, cancellation);
             PowerConfirmation? power = null;
             while (!cancellation.IsCancellationRequested)
@@ -239,6 +240,9 @@ internal sealed partial class ControllerServer(PairingStore store, ControllerWin
                         break;
                     case "preview.stop":
                         StopPreview();
+                        break;
+                    case "preview.select":
+                        await SelectPreviewDisplayAsync(ws, context, payload, cancellation);
                         break;
                     case "preview.viewport":
                         ApplyPreviewViewport(context, payload);
